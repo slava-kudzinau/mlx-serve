@@ -11,8 +11,7 @@ const RPS = 4;
 
 /// MLX's `qmv_fast` loop (load_vector + qdot) at BITS 4, 6 or 8. A lane
 /// loads VPL inputs a block (16 at 4-bit, else 8), pre-divided so masked
-/// fields need no shift; the 4/6-bit sum adds each run of 4 in bf16 first, as
-/// MLX does on bfloat16_t, the 8-bit one adds each input in float. The tail of
+/// fields need no shift; the input sum uses float for every width. The tail of
 /// a K that is not a multiple of the 32 * VPL block runs one more chunk on the
 /// lanes below (K % block) / VPL. Reads nothing but its own row of x.
 pub const HEADER = kernelSource("kernels/qmm/rowqmv_header.metal");
@@ -22,7 +21,7 @@ pub const HEADER = kernelSource("kernels/qmm/rowqmv_header.metal");
 pub const QMV_SOURCE = kernelSource("kernels/qmm/rowqmv_qmv.metal");
 
 var qmv_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool };
+const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool, narrow: bool };
 var cfg_cache: std.AutoHashMapUnmanaged(CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
 pub fn newKernel(name: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
@@ -41,13 +40,14 @@ fn qmvConfig(key: CfgKey) !mlx.mlx_fast_metal_kernel_config {
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
     const out_shape = [_]c_int{ key.rows, key.n };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 2, .bfloat16));
+    const rps: c_int = if (key.narrow) 1 else RPS;
     const blocks: c_int = if (key.rows <= 8) 2 else 1;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32 * key.rows, @divExact(key.n, RPS), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32 * key.rows, @divExact(key.n, rps), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32 * key.rows, blocks, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "K", key.k));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "N", key.n));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RPS", RPS));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RPS", rps));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(config, "RELU2", key.relu2));
     try cfg_cache.put(std.heap.c_allocator, key, config);
@@ -80,6 +80,16 @@ pub fn qmv(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_ar
 
 /// `qmv` with mlx-lm's relu2 on the bf16 output (`relu2`): bf16(max(bf16(acc), 0)^2).
 pub fn qmvAct(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return launch(x, w, sc, bi, bits, group_size, relu2, false, s);
+}
+
+/// Spread the output over four times as many simdgroups without changing the dot order.
+/// Only whole passes match the stock one-row reduction.
+pub fn solo(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return launch(x, w, sc, bi, bits, group_size, false, true, s);
+}
+
+fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, narrow: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !fits(w, sc, bi, bits, group_size) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const ws = mlx.getShape(w);
     if (ws.len != 2) return null;
@@ -90,6 +100,7 @@ pub fn qmvAct(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx
     var rows: c_int = 1;
     for (xs[0 .. xs.len - 1]) |d| rows *= d;
     if (rows < 1 or rows > MAX_ROWS) return null;
+    if (narrow and (rows != 1 or @rem(k, 512) != 0)) return null;
     const n = ws[0];
 
     if (qmv_kernel == null) qmv_kernel = try newKernel("msv_rowqmv", &.{ "x", "w", "scales", "biases" }, &.{"y"}, QMV_SOURCE);
@@ -98,7 +109,7 @@ pub fn qmvAct(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, qmv_kernel.?, in_vec, try qmvConfig(.{ .rows = rows, .n = n, .k = k, .bits = bits, .gs = group_size, .relu2 = relu2 }), s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, qmv_kernel.?, in_vec, try qmvConfig(.{ .rows = rows, .n = n, .k = k, .bits = bits, .gs = group_size, .relu2 = relu2, .narrow = narrow }), s));
     var y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
@@ -479,95 +490,95 @@ test "rowqmv.experts: rows are width-invariant bit for bit and match the f32 Swi
     const I: c_int = 1856;
     const TOPK: c_int = 6;
     for ([_]u32{ 4, 6, 8 }) |bits| {
-    const f1 = try randBf16(a, &.{ E, I, D }, 0.03, rnd, s);
-    defer _ = mlx.mlx_array_free(f1);
-    const f2 = try randBf16(a, &.{ E, D, I }, 0.03, rnd, s);
-    defer _ = mlx.mlx_array_free(f2);
-    const q1 = try quantize(f1, 64, @intCast(bits), s);
-    defer q1.deinit();
-    const q2 = try quantize(f2, 64, @intCast(bits), s);
-    defer q2.deinit();
-    const fc1 = [3]mlx.mlx_array{ q1.w, q1.sc, q1.bi };
-    const fc2 = [3]mlx.mlx_array{ q2.w, q2.sc, q2.bi };
-    const x = try randBf16(a, &.{ MAX_ROWS, D }, 1.0, rnd, s);
-    defer _ = mlx.mlx_array_free(x);
-    var idv: [MAX_ROWS * TOPK]u32 = undefined;
-    for (&idv) |*v| v.* = rnd.uintLessThan(u32, E);
-    const ids = mlx.mlx_array_new_data(&idv, &[_]c_int{MAX_ROWS * TOPK}, 1, .uint32);
-    defer _ = mlx.mlx_array_free(ids);
+        const f1 = try randBf16(a, &.{ E, I, D }, 0.03, rnd, s);
+        defer _ = mlx.mlx_array_free(f1);
+        const f2 = try randBf16(a, &.{ E, D, I }, 0.03, rnd, s);
+        defer _ = mlx.mlx_array_free(f2);
+        const q1 = try quantize(f1, 64, @intCast(bits), s);
+        defer q1.deinit();
+        const q2 = try quantize(f2, 64, @intCast(bits), s);
+        defer q2.deinit();
+        const fc1 = [3]mlx.mlx_array{ q1.w, q1.sc, q1.bi };
+        const fc2 = [3]mlx.mlx_array{ q2.w, q2.sc, q2.bi };
+        const x = try randBf16(a, &.{ MAX_ROWS, D }, 1.0, rnd, s);
+        defer _ = mlx.mlx_array_free(x);
+        var idv: [MAX_ROWS * TOPK]u32 = undefined;
+        for (&idv) |*v| v.* = rnd.uintLessThan(u32, E);
+        const ids = mlx.mlx_array_new_data(&idv, &[_]c_int{MAX_ROWS * TOPK}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(ids);
 
-    const all = (try experts(x, ids, TOPK, fc1, fc2, .{ bits, 64 }, .{ bits, 64 }, s)) orelse return error.Declined;
-    defer _ = mlx.mlx_array_free(all);
-    try testing.expectEqualSlices(c_int, &.{ MAX_ROWS * TOPK, D }, mlx.getShape(all));
+        const all = (try experts(x, ids, TOPK, fc1, fc2, .{ bits, 64 }, .{ bits, 64 }, s)) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(all);
+        try testing.expectEqualSlices(c_int, &.{ MAX_ROWS * TOPK, D }, mlx.getShape(all));
 
-    // Width invariance: a 1-row call and a 4-row window give the same rows.
-    for ([_][2]c_int{ .{ 0, 1 }, .{ 7, 8 }, .{ 3, 7 } }) |win| {
-        const xw = try sliceRows(x, win[0], win[1], s);
-        defer _ = mlx.mlx_array_free(xw);
-        var idw = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(idw);
-        try mlx.check(mlx.mlx_slice(&idw, ids, &[_]c_int{win[0] * TOPK}, 1, &[_]c_int{win[1] * TOPK}, 1, &[_]c_int{1}, 1, s));
-        const got = (try experts(xw, idw, TOPK, fc1, fc2, .{ bits, 64 }, .{ bits, 64 }, s)).?;
-        defer _ = mlx.mlx_array_free(got);
-        const want = try sliceRows(all, win[0] * TOPK, win[1] * TOPK, s);
-        defer _ = mlx.mlx_array_free(want);
-        try expectBitEqual(got, want, s);
-    }
-
-    // Truth per pair: f32 x @ W1[e].T, relu^2, @ W2[e].T.
-    var worst: f32 = 0;
-    for (0..MAX_ROWS * TOPK) |p| {
-        const e: c_int = @intCast(idv[p]);
-        const r: c_int = @intCast(p / @as(usize, TOPK));
-        var w1s: [3]mlx.mlx_array = undefined;
-        var w2s: [3]mlx.mlx_array = undefined;
-        for (0..3) |i| {
-            w1s[i] = try takeExpert(fc1[i], e, s);
-            w2s[i] = try takeExpert(fc2[i], e, s);
+        // Width invariance: a 1-row call and a 4-row window give the same rows.
+        for ([_][2]c_int{ .{ 0, 1 }, .{ 7, 8 }, .{ 3, 7 } }) |win| {
+            const xw = try sliceRows(x, win[0], win[1], s);
+            defer _ = mlx.mlx_array_free(xw);
+            var idw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(idw);
+            try mlx.check(mlx.mlx_slice(&idw, ids, &[_]c_int{win[0] * TOPK}, 1, &[_]c_int{win[1] * TOPK}, 1, &[_]c_int{1}, 1, s));
+            const got = (try experts(xw, idw, TOPK, fc1, fc2, .{ bits, 64 }, .{ bits, 64 }, s)).?;
+            defer _ = mlx.mlx_array_free(got);
+            const want = try sliceRows(all, win[0] * TOPK, win[1] * TOPK, s);
+            defer _ = mlx.mlx_array_free(want);
+            try expectBitEqual(got, want, s);
         }
-        defer for (w1s ++ w2s) |t| {
-            _ = mlx.mlx_array_free(t);
-        };
-        const d1 = try dequantF32(w1s, 64, @intCast(bits), s);
-        defer _ = mlx.mlx_array_free(d1);
-        const d2 = try dequantF32(w2s, 64, @intCast(bits), s);
-        defer _ = mlx.mlx_array_free(d2);
-        const xr = try sliceRows(x, r, r + 1, s);
-        defer _ = mlx.mlx_array_free(xr);
-        var xf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xf);
-        try mlx.check(mlx.mlx_astype(&xf, xr, .float32, s));
-        var t1 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(t1);
-        try mlx.check(mlx.mlx_transpose(&t1, d1, s));
-        var h = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(h);
-        try mlx.check(mlx.mlx_matmul(&h, xf, t1, s));
-        const zero = mlx.mlx_array_new_float(0);
-        defer _ = mlx.mlx_array_free(zero);
-        var hr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(hr);
-        try mlx.check(mlx.mlx_maximum(&hr, h, zero, s));
-        var h2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(h2);
-        try mlx.check(mlx.mlx_square(&h2, hr, s));
-        var t2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(t2);
-        try mlx.check(mlx.mlx_transpose(&t2, d2, s));
-        var truth = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(truth);
-        try mlx.check(mlx.mlx_matmul(&truth, h2, t2, s));
-        const got = try sliceRows(all, @intCast(p), @intCast(p + 1), s);
-        defer _ = mlx.mlx_array_free(got);
-        var gf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gf);
-        try mlx.check(mlx.mlx_astype(&gf, got, .float32, s));
-        var d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(d);
-        try mlx.check(mlx.mlx_subtract(&d, gf, truth, s));
-        worst = @max(worst, @sqrt(try sumSq(d, s) / try sumSq(truth, s)));
-    }
-    try testing.expect(worst < 2e-2);
+
+        // Truth per pair: f32 x @ W1[e].T, relu^2, @ W2[e].T.
+        var worst: f32 = 0;
+        for (0..MAX_ROWS * TOPK) |p| {
+            const e: c_int = @intCast(idv[p]);
+            const r: c_int = @intCast(p / @as(usize, TOPK));
+            var w1s: [3]mlx.mlx_array = undefined;
+            var w2s: [3]mlx.mlx_array = undefined;
+            for (0..3) |i| {
+                w1s[i] = try takeExpert(fc1[i], e, s);
+                w2s[i] = try takeExpert(fc2[i], e, s);
+            }
+            defer for (w1s ++ w2s) |t| {
+                _ = mlx.mlx_array_free(t);
+            };
+            const d1 = try dequantF32(w1s, 64, @intCast(bits), s);
+            defer _ = mlx.mlx_array_free(d1);
+            const d2 = try dequantF32(w2s, 64, @intCast(bits), s);
+            defer _ = mlx.mlx_array_free(d2);
+            const xr = try sliceRows(x, r, r + 1, s);
+            defer _ = mlx.mlx_array_free(xr);
+            var xf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xf);
+            try mlx.check(mlx.mlx_astype(&xf, xr, .float32, s));
+            var t1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(t1);
+            try mlx.check(mlx.mlx_transpose(&t1, d1, s));
+            var h = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(h);
+            try mlx.check(mlx.mlx_matmul(&h, xf, t1, s));
+            const zero = mlx.mlx_array_new_float(0);
+            defer _ = mlx.mlx_array_free(zero);
+            var hr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(hr);
+            try mlx.check(mlx.mlx_maximum(&hr, h, zero, s));
+            var h2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(h2);
+            try mlx.check(mlx.mlx_square(&h2, hr, s));
+            var t2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(t2);
+            try mlx.check(mlx.mlx_transpose(&t2, d2, s));
+            var truth = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(truth);
+            try mlx.check(mlx.mlx_matmul(&truth, h2, t2, s));
+            const got = try sliceRows(all, @intCast(p), @intCast(p + 1), s);
+            defer _ = mlx.mlx_array_free(got);
+            var gf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gf);
+            try mlx.check(mlx.mlx_astype(&gf, got, .float32, s));
+            var d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(d);
+            try mlx.check(mlx.mlx_subtract(&d, gf, truth, s));
+            worst = @max(worst, @sqrt(try sumSq(d, s) / try sumSq(truth, s)));
+        }
+        try testing.expect(worst < 2e-2);
     }
 }
 

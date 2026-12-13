@@ -16,7 +16,6 @@ const ssmEntryBytes = @import("../ssm/entry.zig").ssmEntryBytes;
 const ssmFreeSpecCapture = @import("../ssm/entry.zig").ssmFreeSpecCapture;
 const testing = std.testing;
 
-
 /// Grammar-constrained sampling state. The caller owns `grammar`, `token_bytes`,
 /// and `mask_buf`; the generator only reads them. `mask_buf.len` must equal
 /// `token_bytes.bytes.len` (the tokenizer's vocab size).
@@ -108,7 +107,7 @@ pub const MtpHeadRef = union(enum) {
     }
 
     /// One draft row past a padded history append (`HeadPlace`); qwen4 only.
-    pub fn forwardPlaced(self: MtpHeadRef, cache: *MtpCacheRef, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, place: *const Qwen4Mtp.HeadPlace, want: mtp_mod.StepWant) !mtp_mod.StepOut {
+    pub fn forwardPlaced(self: MtpHeadRef, cache: *MtpCacheRef, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, place: *Qwen4Mtp.HeadPlace, want: mtp_mod.StepWant) !mtp_mod.StepOut {
         const t = switch (self) {
             .qwen, .plugin => return error.MtpPlacement,
             .qwen4 => |t| t,
@@ -467,7 +466,6 @@ pub const MtpCacheRef = union(enum) {
 /// An MTP committed-history cache restored from the prefix cache, plus the
 /// absolute target position its index 0 represents.
 pub const MtpRestored = struct { cache: MtpCacheRef, base: usize };
-
 
 test "MTP plugin head cache: each head's recurrent entry keeps what its handle sets, freed with the cache" {
     const abi = @import("../../../abi/plugin.zig");

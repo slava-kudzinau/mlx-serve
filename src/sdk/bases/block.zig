@@ -46,7 +46,7 @@ pub const Memo = struct {
     n: usize = 0,
 
     const cap = 16;
-    pub const What = enum(u8) { band, decode_mask, angles, cast };
+    pub const What = enum(u8) { band, decode_mask, angles, angles_dyn, offsets, cast };
     /// What was built and every value it was built from.
     pub const Key = struct { what: What, n: [7]i64 = @splat(0) };
 };
@@ -143,7 +143,7 @@ pub const Ctx = struct {
     }
     /// `x` as `dt`, cast once per forward.
     pub fn castOnce(c: *const Ctx, x: Array, dt: ops.Dtype) !Array {
-        const key: Memo.Key = .{ .what = .cast, .n = .{ @intCast(@intFromPtr(x.ctx)), @intFromEnum(dt), 0, 0, 0, 0, 0 } };
+        const key: Memo.Key = .{ .what = .cast, .n = .{ @intCast(@intFromPtr(x.ctx)), @backingInt(dt), 0, 0, 0, 0, 0 } };
         if (c.recall(key)) |m| return m;
         return c.remember(key, try c.g.astype(x, dt));
     }

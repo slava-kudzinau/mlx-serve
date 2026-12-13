@@ -348,14 +348,12 @@ private struct MiniCapability: View {
     private var tip: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(CapabilityTip.lines(for: pick), id: \.self) { line in
-                Text(L10n.text(line)).font(.app(.caption))
+                Text(verbatim: line).font(.app(.caption))
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
-        .shadow(radius: 4, y: 2)
+        .glassEffect(.regular, in: .rect(cornerRadius: 6))
         .allowsHitTesting(false)
     }
 
@@ -597,8 +595,7 @@ private struct RecommendedModelTableRow: View {
 
     private func startDownload() {
         if let f = pick.ggufFilename {
-            // GGUF/ds4 pick: fetch the specific quant (the download path also
-            // auto-pulls the ds4 MTP draft head).
+            // GGUF pick: fetch the specific quant.
             downloads.startGguf(
                 repoId: pick.repoId,
                 quant: GgufQuant(filename: f, label: DownloadManager.quantLabel(forFilename: f))
@@ -639,8 +636,8 @@ private struct DiscoverPane: View {
                 .background(.quaternary.opacity(0.5))
                 .cornerRadius(8)
 
-                // Weight-format filter: MLX (safetensors), GGUF (llama.cpp /
-                // ds4), or Other (ModelOpt packs served as published). Re-runs the search on change.
+                // Weight-format filter: MLX (safetensors), GGUF (llama.cpp),
+                // or Other (ModelOpt packs served as published). Re-runs the search on change.
                 Picker("Format", selection: $searchService.format) {
                     ForEach(ModelFormat.allCases) { f in
                         Text(L10n.text(f.label)).tag(f)
@@ -2052,9 +2049,10 @@ private struct LocalModelRow: View {
         let socket = model.quantFile == nil
             ? DrafterGems.badge(override, modelDir: model.path, hasMtpHead: model.hasMtpHead, options: appState.serverOptions)
             : SocketBadge(stone: nil, skull: false)
-        settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType,
-                                                   engines: ModelSettingsApply.row(for: model.path, in: appState.server.allModels)?.engines,
-                                                   socket: socket)
+        let live = ModelSettingsApply.row(for: model.path, in: server.allModels)
+        settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType, engines: live?.engines,
+                                                   socket: socket, qwen4: model.supportsQwen4Prefill && AnePrefillAdvice.liveIsM5Family,
+                                                   loadedPrefill: live?.qwen4Prefill)
     }
 
     private func revealInFinder() {
@@ -2190,15 +2188,16 @@ private struct LocalModelRow: View {
             // replaced by an In-use badge rather than merely greyed out, so the
             // click produces visible feedback.
             HStack(spacing: 6) {
-                if model.isChatPickable {
+                switch ModelRowActions.useKind(for: model, rows: appState.server.allModels) {
+                case .chat:
                     if useState == .idle {
                         UseModelButton(path: model.path, name: model.name)
                     } else {
                         ModelUseBadge(state: useState)
                     }
-                } else if model.isDecisionPack {
+                case .decision:
                     UseDecisionModelButton(path: model.path, name: model.name)
-                } else if let modality = MediaModality.of(modelType: model.mediaModelType, path: model.path, rows: appState.server.allModels) {
+                case .media(let modality):
                     // A media checkpoint is a real, loadable, servable model —
                     // it just is not a CHAT model, and until now that meant the
                     // only verb the browser offered for it was Delete. This
@@ -2208,8 +2207,10 @@ private struct LocalModelRow: View {
                     // opens the pane that owns the model instead, and lets the
                     // pane load it the way it always has.
                     UseMediaModelButton(modality: modality, name: model.name)
+                case nil:
+                    EmptyView()
                 }
-                if let check = updateCheck, case .update(let update) = check.result {
+                if !model.isDownloading, let check = updateCheck, case .update(let update) = check.result {
                     Button {
                         if update.replaces > 0 { confirmReplace = check } else { applyUpdate(check) }
                     } label: {
@@ -2245,6 +2246,8 @@ private struct LocalModelRow: View {
                         Text(verbatim: live.state.percentFormatted)
                             .font(.app(.caption).monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         TransferControls(paused: false,
                                          onPause: { downloads.pause(live.repoId) },
                                          onResume: {},
@@ -2336,6 +2339,7 @@ private struct LocalModelRow: View {
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
         .sheet(item: $settings, onDismiss: refreshOverrides) { ModelSettingsSheet(request: $0).environmentObject(appState).environmentObject(server).environmentObject(downloads) }
         .onAppear(perform: refreshOverrides)
+        .onChange(of: ModelSettingsApply.row(for: model.path, in: server.allModels)?.qwen4Prefill) { refreshOverrides() }
         .contextMenu {
             if model.isChatPickable, useState == .idle {
                 Button {

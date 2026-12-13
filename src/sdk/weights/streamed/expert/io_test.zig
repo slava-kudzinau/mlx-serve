@@ -218,7 +218,7 @@ test "dsv41 io: injected faults map to status words" {
         // 1 EINTR: retried inside the call, uncounted.
         .{ .code = 1, .arg = 0, .hit = .gu1, .want = .{ .ok, .ok, .ok, .ok } },
         // 2 EIO: that range fails with errno; every other range is its own job and lands.
-        .{ .code = 2, .arg = 0, .hit = .gu1, .want = .{ .ok, .os_error, .ok, .ok }, .err = @intFromEnum(std.posix.E.IO) },
+        .{ .code = 2, .arg = 0, .hit = .gu1, .want = .{ .ok, .os_error, .ok, .ok }, .err = @backingInt(std.posix.E.IO) },
         // 3 zero return: a short read.
         .{ .code = 3, .arg = 0, .hit = .down0, .want = .{ .ok, .ok, .short, .ok } },
         // 4 truncated past the skip: 200 bytes land, the range continues.
@@ -644,14 +644,14 @@ test "dsv41 io: the watchdog forces a gate whose bytes never land; stop and the 
     try rig.pool.wait(f0, 2, 10 * std.time.ns_per_s);
     // Host release: a gate over a ticket that never publishes is forced by value.
     const phantom: u32 = 500;
-    rig.pool.res[phantom * res_w] = @intFromEnum(Status.pending);
+    rig.pool.res[phantom * res_w] = @backingInt(Status.pending);
     try rig.register(&.{&.{phantom}});
     rig.pool.releaseGates(4);
     try testing.expectEqual(@as(i64, 4), @atomicLoad(i64, rig.word, .acquire));
     try testing.expectEqual(@as(i64, 1), rig.pool.counter(.ev_host_released));
     // Stop: a live gate is released so no GPU wait outlives the pool.
     const phantom2: u32 = 501;
-    rig.pool.res[phantom2 * res_w] = @intFromEnum(Status.pending);
+    rig.pool.res[phantom2 * res_w] = @backingInt(Status.pending);
     try rig.register(&.{&.{phantom2}});
     try testing.expectEqual(@as(i64, 4), @atomicLoad(i64, rig.word, .acquire));
     _ = c.q3ld_quiesce(10 * std.time.ns_per_s);
@@ -890,13 +890,13 @@ test "dsv41 io cov: a running pool refuses a malformed job and a pending ticket 
         try testing.expectEqual(@as(c_int, -1), c.q3ld_submit(fd, size, -1, s.n, s.ngu, s.ndown, &offs, &rows, &lens, s.first));
     }
     // A ticket still pending (its status word) refuses the submit, raw and through Records.
-    pool.res[5 * res_w] = @intFromEnum(Status.pending);
+    pool.res[5 * res_w] = @backingInt(Status.pending);
     try testing.expectEqual(@as(c_int, -2), rawSubmit(pool, fd, size, -1, 0, 100, lens[0..1], lens[1..2], &dst, 4));
     pool.res[5 * res_w] = 0;
     const small = [n_components]u64{ 10, 10, 10, 10, 10, 10, 10, 10, 10 };
     var d = try Dests.init(1, &small);
     defer testing.allocator.free(d.buf);
-    pool.res[0] = @intFromEnum(Status.pending);
+    pool.res[0] = @backingInt(Status.pending);
     try testing.expectError(error.TicketsBusy, R96.submit(pool, f.ufd, &.{0}, &.{1000}, d.rows[0..1], &small));
     pool.res[0] = 0;
     // Shapes Records refuses before the pool: no record, offsets that do not match the rows.
@@ -996,7 +996,7 @@ test "dsv41 io cov: ranges at and past the end of file, zero-length parts, a sho
         const down_want: Status = if (cs.fd < 0) .os_error else if (down + dl_total > @as(u64, @intCast(cs.size))) .short else .ok;
         try testing.expectEqual(down_want, pool.result(t + 1).status);
         if (down_want == .ok) try testing.expectEqualSlices(u8, f.image[down..][0..dl_total], dst[gl_total..][0..dl_total]);
-        if (cs.want == .os_error) try testing.expectEqual(@as(i64, @intFromEnum(std.posix.E.BADF)), r.errno);
+        if (cs.want == .os_error) try testing.expectEqual(@as(i64, @backingInt(std.posix.E.BADF)), r.errno);
         if (cs.gu == page - 1) try testing.expect(r.preadv_calls >= 4);
     }
 }
@@ -1216,10 +1216,10 @@ test "dsv41 io cov: horizon-N steps keep, promote and drop queued records; a ful
     // D is not (dropped); E is issued two ahead.
     try testing.expectEqual(@as(i32, 1), q3raw.q3ld_spec_stepn(fd, size, 1, 2, &[2]i32{ 1, 0 }, &[1]i64{C}, &[2]i32{ 0, 1 }, &[1]i64{E}));
     try testing.expectEqual(@as(i64, 3), pool.counter(.expired));
-    try testing.expectEqual(@as(i64, 1), counterAt(pool, @intFromEnum(io.Counter.h_kept) + 1));
-    try testing.expectEqual(@as(i64, 1), counterAt(pool, @intFromEnum(io.Counter.h_dropped) + 1));
-    try testing.expectEqual(@as(i64, 2), counterAt(pool, @intFromEnum(io.Counter.h_submitted)));
-    try testing.expectEqual(@as(i64, 3), counterAt(pool, @intFromEnum(io.Counter.h_submitted) + 1));
+    try testing.expectEqual(@as(i64, 1), counterAt(pool, @backingInt(io.Counter.h_kept) + 1));
+    try testing.expectEqual(@as(i64, 1), counterAt(pool, @backingInt(io.Counter.h_dropped) + 1));
+    try testing.expectEqual(@as(i64, 2), counterAt(pool, @backingInt(io.Counter.h_submitted)));
+    try testing.expectEqual(@as(i64, 3), counterAt(pool, @backingInt(io.Counter.h_submitted) + 1));
     var raw_st: [spec_state_w * max_spec]i64 = undefined;
     try testing.expectEqual(@as(i32, 4), c.q3ld_spec_state(&raw_st));
     var seen: u32 = 0;
@@ -1308,7 +1308,7 @@ test "dsv41 io cov: the event class's arming refusals, the gate ring's bounds, a
     try testing.expectError(error.GateRefused, pool.registerGates(&.{1}, &.{0}, &.{}));
     try pool.armEvent(.host, w, 60 * std.time.ns_per_s, 0);
     // A gate over a pending ticket heads the ring; a second gate may not wait for that ticket, nor for a negative count.
-    pool.res[60 * res_w] = @intFromEnum(Status.pending);
+    pool.res[60 * res_w] = @backingInt(Status.pending);
     defer pool.res[60 * res_w] = 0;
     try pool.registerGates(&.{1}, &.{1}, &.{60});
     try testing.expectError(error.GateInvalid, pool.registerGates(&.{2}, &.{1}, &.{60}));
@@ -1510,7 +1510,7 @@ test "dsv41 io cov: an in-flight record parks (class 1) or pauses (class 0) when
     try testing.expectEqual(@as(i32, 0), q3raw.q3ld_spec_stepn(fd, size, 1, 2, &[2]i32{ 0, 0 }, &none, &[2]i32{ 0, 0 }, &none));
     try testing.expectEqual(@as(i64, 1), pool.counter(.abandoned));
     try testing.expectEqual(pg, pool.counter(.abandoned_bytes));
-    try testing.expectEqual(@as(i64, 1), counterAt(pool, @intFromEnum(io.Counter.h_dropped) + 1));
+    try testing.expectEqual(@as(i64, 1), counterAt(pool, @backingInt(io.Counter.h_dropped) + 1));
     // Demand idle again (a later pre-read call expires the held ranges).
     try testing.expectEqual(@as(i32, 0), c.q3ld_pre_read_lens(fd, size, 101, 0, &none, &l));
     try waitFor(pool, preIdle);
@@ -1725,5 +1725,5 @@ test "dsv41 io: unaligned speculative record exceeding slot_bytes is never marke
     // Verify C pool ABI/limits match the synced header constants.
     try testing.expectEqual(@as(i32, 512), c.q3ld_max_gates());
     try testing.expectEqual(@as(i32, 768), c.q3ld_max_gate_tickets());
-    try testing.expectEqual(@as(i32, 2026110203), c.q3ld_abi());
+    try testing.expectEqual(@as(i32, 2026120401), c.q3ld_abi());
 }

@@ -329,7 +329,6 @@ pub inline fn cli() *CliState {
     return cli_shared.get();
 }
 
-
 const model_mod = @import("../../sdk/config/model.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util_mod = @import("../../sdk/util/io_util.zig");
@@ -418,6 +417,8 @@ pub const Transformer = struct {
     mtp_group_calibration: @import("spec/mtp_group_planner.zig").Calibration = .{},
     /// What a DSpark group round's verify costs on this model (`spec/dspark_group.zig`). Inference thread only.
     dspark_group_cost: @import("spec/dflash/policy.zig").GroupCost = .{},
+    /// The drafting backoff this model's DSpark group rounds share. Inference thread only.
+    dspark_group_drafting: @import("spec/dflash/policy.zig").Drafting = .{},
     /// What a plain DSpark step costs on this model, carried from request to request. Inference thread only.
     dspark_plain: @import("spec/dflash/policy.zig").PlainCost = @import("spec/dflash/policy.zig").PlainCost.seeded,
     cost_trace_active: bool = false,
@@ -495,7 +496,6 @@ pub const Transformer = struct {
     // assistant drafter for h_prev seed.
     // Single-threaded: generation runs on one thread per Transformer.
     capture_hidden: ?*mlx.mlx_array = null,
-
 
     // Prompt cache for prefix reuse across requests
     prompt_cache: ?PrefillCache,
@@ -713,6 +713,7 @@ pub const Transformer = struct {
     pub const sharesModuleReadonlyState = @import("dispatch.zig").sharesModuleReadonlyState;
     pub const moduleSpecWiring = @import("dispatch.zig").moduleSpecWiring;
     pub const prefillsWholePrompt = @import("dispatch.zig").prefillsWholePrompt;
+    pub const foldsPromptTail = @import("dispatch.zig").foldsPromptTail;
     pub const dsparkStages = @import("dispatch.zig").dsparkStages;
     pub const moduleStateSpecRollback = @import("dispatch.zig").moduleStateSpecRollback;
     pub const forward = @import("dispatch.zig").forward;

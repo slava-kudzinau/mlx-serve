@@ -2,7 +2,6 @@
 //! and owns the launch-flag globals main.zig and server.zig write (a var cannot be aliased).
 const std = @import("std");
 const mtp_acceptance = @import("../../sdk/spec/mtp_acceptance.zig");
-pub const explicitPrefillChunkU32 = @import("generate/prefill_chunk.zig").explicitPrefillChunkU32;
 pub const mtpGreedyTailFor = @import("generate/prefill_chunk.zig").mtpGreedyTailFor;
 pub const commitAdaptiveWidth = @import("generate/prefill_chunk.zig").commitAdaptiveWidth;
 pub const AdaptiveWidthState = @import("generate/prefill_chunk.zig").AdaptiveWidthState;
@@ -97,7 +96,6 @@ pub const computeEmbeddingsBatch = @import("embed/pooling.zig").computeEmbedding
 pub const computeEmbeddingsBatchWith = @import("embed/pooling.zig").computeEmbeddingsBatchWith;
 pub const MAX_TOP_LOGPROBS = @import("sampling/logprobs.zig").MAX_TOP_LOGPROBS;
 pub const promptLogprobs = @import("sampling/logprobs.zig").promptLogprobs;
-
 
 /// The launch's prefill chunk settings, set once from the CLI before `serve()` runs (`configure.apply`); one copy for
 /// every compile unit, since a plugin unit sizes chunks too (`Shared`).

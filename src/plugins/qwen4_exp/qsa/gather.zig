@@ -2,6 +2,8 @@
 //! floors, eligibility and transient bills.
 
 const std = @import("std");
+const env = @import("../../../env.zig");
+const shared = @import("../../../sdk/util/shared.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -31,7 +33,6 @@ const qsaProbeLcgBf16 = @import("../../../sdk/blocks/attention/sparse_block/prob
 const qsaProbeMaxAbsDiff = @import("../../../sdk/blocks/attention/sparse_block/probe.zig").qsaProbeMaxAbsDiff;
 const qsaVerifyGatherEnabled = @import("verify_gather.zig").qsaVerifyGatherEnabled;
 const qsaVerifyGatherMinKvFor = @import("verify_gather.zig").qsaVerifyGatherMinKvFor;
-
 
 /// The block-gather kernel serves the qwen4_exp QSA prefill; the test seam's false
 /// runs the dense [S, kv] mask arm.
@@ -70,7 +71,6 @@ pub fn qsaGatherBk() c_int {
     return qsa_gather_bk_override orelse QSA_GATHER_BK_DEFAULT;
 }
 
-
 /// Decode-width QSA gather (S==1): reuse the sorted block selection and read
 /// only the selected blocks + incomplete tail instead of the full KV — O(topk)
 /// per step, never O(kv). The test seam's false runs the dense bool-mask arm
@@ -106,7 +106,6 @@ pub fn qsaBatchedGatherFloor(seq_len: c_int, quantized: bool) c_int {
     return qsaGatherMinKv();
 }
 
-
 /// The newest SSM checkpoint takes a view of the slot's live
 /// history at commit (`handoffQsaHistoryToLatest`): one copy per (slot ∪ entry).
 pub fn qsaHistoryShareEnabled() bool {
@@ -128,28 +127,31 @@ pub const ATTN_QSA256_KERNEL_HEADER = ATTN256_KERNEL_HEADER ++ kernelSource("plu
 /// incomplete tail — O(budget) per token, never O(kv). Fragment math,
 /// staging and online softmax mirror msv_attn_p256.
 pub const ATTN_QSA256_KERNEL_SOURCE = kernelSource("plugins/qwen4_exp/kernels/attn_qsa256.metal");
+pub const ATTN_QSA256_2SEG_HEADER = "#define QSA_TWO_SEG 1\n" ++ ATTN_QSA256_KERNEL_HEADER;
 
 var attn_qsa256_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+var attn_qsa256_2seg_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 
-fn getAttnQsa256Kernel() !mlx.mlx_fast_metal_kernel {
-    if (attn_qsa256_kernel_cached) |kk| return kk;
-    const input_names = [_][*:0]const u8{ "q", "k", "v", "scl", "blocks" };
+fn getAttnQsa256Kernel(two_seg: bool) !mlx.mlx_fast_metal_kernel {
+    const cached = if (two_seg) &attn_qsa256_2seg_kernel_cached else &attn_qsa256_kernel_cached;
+    if (cached.*) |kk| return kk;
+    const input_names: []const [*:0]const u8 = if (two_seg) &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" } else &.{ "q", "k", "v", "scl", "blocks" };
     const output_names = [_][*:0]const u8{"out"};
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    const in_vec = mlx.mlx_vector_string_new_data(input_names.ptr, input_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "msv_attn_qsa256",
+        if (two_seg) "msv_attn_qsa256_2seg" else "msv_attn_qsa256",
         in_vec,
         out_vec,
         ATTN_QSA256_KERNEL_SOURCE,
-        ATTN_QSA256_KERNEL_HEADER,
-        false, // K/V are cache views (see msv_attn_p256)
+        if (two_seg) ATTN_QSA256_2SEG_HEADER else ATTN_QSA256_KERNEL_HEADER,
+        false, // K/V are cache views
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    attn_qsa256_kernel_cached = kernel;
+    cached.* = kernel;
     return kernel;
 }
 
@@ -158,7 +160,37 @@ fn getAttnQsa256Kernel() !mlx.mlx_fast_metal_kernel {
 // thread) and a failure latches the stock gather for the process.
 var qsa_nax_os_cached: ?bool = null;
 var qsa_nax_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+var qsa_nax_range_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+var qsa_nax_range_combine_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+var qsa_nax_2seg_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
+const QsaNaxRangeCell = struct { failed: std.atomic.Value(u8) = .init(0) };
+pub const qsa_nax_range_shared = @import("../../../sdk/util/shared.zig").Shared(QsaNaxRangeCell, "qsa_nax_range_failed", .{}, @This());
+
+pub fn qsaNaxRangeFailed() bool {
+    return qsa_nax_range_shared.get().failed.load(.acquire) != 0;
+}
+
+fn qsaNaxRangeMarkFailed(reason: []const u8) void {
+    if (qsa_nax_range_shared.get().failed.swap(1, .acq_rel) == 0) {
+        log.info("[qsa-gather] range-split disabled ({s}); staying on single-pass msv_qsa_nax\n", .{reason});
+    }
+}
+
+var qsa_nax_range_logged: bool = false;
+
+/// Transient bytes held by the range-split partial accumulators (`[1, nsplit, Hq, S, 256]` f32
+/// plus `[1, nsplit, Hq, S]` max/sum f32) when range slicing engages for one live layer.
+/// Reads probe state without arming so pre-load context sizing never dispatches a kernel.
+pub fn qsaNaxRangeTransientBytes(q_len: u64, kv_len: u64, n_heads: u64, gqa: c_int) u64 {
+    if (!qsaNaxEnabled() or !qsaNaxOsOk() or !verifyQmmNaxAvailable() or qsaNaxProbeFailed() or qsaNaxRangeFailed()) return 0;
+    const ql: c_int = @intCast(@min(q_len, std.math.maxInt(c_int)));
+    const kvl: c_int = @intCast(@min(kv_len, std.math.maxInt(c_int)));
+    const nsplit = qsaNaxRangeSplitCount(ql, kvl, qsaNaxPaired(gqa));
+    if (nsplit <= 1) return 0;
+    return @as(u64, @intCast(nsplit)) * n_heads * q_len * (256 + 2) * 4;
+}
 pub var qsa_nax_override: ?bool = null;
+pub var qsa_nax_range_override: ?bool = null;
 
 pub fn qsaNaxEnabled() bool {
     if (qsaNaxProbeFailed()) return false;
@@ -218,17 +250,37 @@ pub fn qsaNaxEligible(
     );
 }
 
-var qsa_nax_probe_state: std.atomic.Value(u8) = .init(0);
+/// Process-wide under `-Dunits` (sdk/util/shared.zig): armed by `trunk_load` in
+/// `engine-modules`, read by both the trunk unit and the MTP head's unit so a probe
+/// failure latch in one unit is visible in the other.
+pub const qsa_nax_probe_shared = shared.Shared(std.atomic.Value(u8), "qsa_nax_probe", .init(0), @This());
 pub var qsa_nax_probe_fail_override: bool = false;
 pub var qsa_nax_probe_flip_override: bool = false;
 var qsa_nax_kernel_builds: usize = 0;
 pub var qsa_gather_used_nax: bool = false;
 pub var qsa_gather_used_pair: bool = false;
 
-/// Simdgroups a gather threadgroup runs: the stock kernel one per 8 grouped heads, NAX always the two 128-dim halves.
-pub fn qsaGatherNsg(nax: bool, gqa: c_int) c_int {
-    return if (nax) 2 else @divTrunc(gqa + 7, 8);
+/// Simdgroups a gather threadgroup runs: the stock kernel one per 8 grouped heads, or two when a threadgroup holds
+/// two queries (NAX always runs the two 128-dim halves).
+pub fn qsaGatherNsg(nax: bool, paired: bool, gqa: c_int) c_int {
+    return if (nax or paired) 2 else @divTrunc(gqa + 7, 8);
 }
+
+pub var qsa_pair_override: ?bool = null;
+
+/// The stock kernel holds two adjacent queries a threadgroup when 8 grouped heads fill one simdgroup each (Qwen4):
+/// the pair walks the union of its block lists, so overlapping picks are staged once for both.
+pub fn qsaStockPaired(gqa: c_int, topk: c_int, ratio: c_int) bool {
+    return gqa == 8 and topk == QSA_NAX_TOPK and ratio == QSA_NAX_RATIO and (qsa_pair_override orelse env.notOff(.QWEN4_QSA_PAIR));
+}
+
+/// The stock kernel's K/V tile: BK keys of 256 bf16, 8 pad.
+pub fn qsaGatherTileBytes(bk: c_int) usize {
+    return @as(usize, @intCast(bk)) * (256 + 8) * 2;
+}
+
+/// A paired stock threadgroup's bytes: the K/V tile, the union list, its prefix counts and two totals.
+pub const qsa_pair_tg_bytes: usize = qsaGatherTileBytes(QSA_GATHER_BK_DEFAULT) + (2 * 512 + 2) * 4 + (512 + 2) * 2 + 2 * 4;
 
 /// A NAX tile holds two queries when 8 grouped heads fill half its 16 rows (Qwen4: 16 heads over 2).
 pub fn qsaNaxPaired(gqa: c_int) bool {
@@ -246,20 +298,21 @@ pub var qsa_gather_engaged_stock: u32 = 0;
 pub var qsa_gather_engaged_nax: u32 = 0;
 
 pub fn qsaNaxProbeFailed() bool {
-    return qsa_nax_probe_state.load(.acquire) == 1;
+    return qsa_nax_probe_shared.get().load(.acquire) == 1;
 }
 
 pub fn qsaNaxArm() void {
+    const state = qsa_nax_probe_shared.get();
     if (qsa_nax_probe_fail_override) {
-        qsa_nax_probe_state.store(1, .release);
+        state.store(1, .release);
         return;
     }
-    if (qsa_nax_probe_state.load(.acquire) != 0) return;
+    if (state.load(.acquire) != 0) return;
     if (qsa_nax_override) |v| if (!v) return;
     if (!verifyQmmNaxAvailable()) return;
     if (!qsaNaxOsOk()) return;
     const ok = qsaNaxRunProbe();
-    qsa_nax_probe_state.store(if (ok) 2 else 1, .release);
+    state.store(if (ok) 2 else 1, .release);
 }
 
 const QSA_NAX_PROBE_FLOOR: f32 = 4.9e-4;
@@ -274,11 +327,12 @@ fn qsaGatherProbeDispatch(
     ratio: c_int,
     nax: bool,
 ) ?mlx.mlx_array {
-    const kernel = (if (nax) getQsaNaxKernel() else getAttnQsa256Kernel()) catch return null;
+    const kernel = (if (nax) getQsaNaxKernel(false) else getAttnQsa256Kernel(false)) catch return null;
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
     const gqa: c_int = @divTrunc(qs[1], ks[1]);
-    const nsg = qsaGatherNsg(nax, gqa);
+    const paired = nax and qsaNaxPaired(gqa);
+    const nsg = qsaGatherNsg(nax, paired, gqa);
     const bk: c_int = if (nax) 32 else qsaGatherBk();
     const one = [_]c_int{1};
     const scl_data = [_]f32{scale};
@@ -288,7 +342,6 @@ fn qsaGatherProbeDispatch(
     defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
     const o_shape = [_]c_int{ qs[0], qs[1], qs[2], 256 };
     if (mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 4, .bfloat16) != 0) return null;
-    const paired = nax and qsaNaxPaired(gqa);
     if (mlx.mlx_fast_metal_kernel_config_set_grid(config, qsaGatherGroups(qs[2], paired) * 32, ks[1] * nsg, qs[0]) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, nsg, 1) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16) != 0) return null;
@@ -296,7 +349,7 @@ fn qsaGatherProbeDispatch(
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio) != 0) return null;
     if (nax and mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa) != 0) return null;
-    if (nax and mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "PAIR", @intFromBool(paired)) != 0) return null;
+    if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "PAIR", @intFromBool(paired)) != 0) return null;
     const inputs_arr = [_]mlx.mlx_array{ q, k, v, scl, blocks };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -362,6 +415,26 @@ fn qsaNaxProbeHeads(s: mlx.mlx_stream, hq: c_int) bool {
         log.info("[qsa-gather] disabled: probe mismatch (nax vs stock)\n", .{});
         return false;
     }
+    // Also probe the range-split variant on the paired geometry (gqa == 8, hq == 16): a mismatch
+    // disables range-split while keeping single-pass NAX armed.
+    const gqa: c_int = @divTrunc(hq, 2);
+    if (qsaNaxPaired(gqa)) {
+        const one_p = [_]c_int{1};
+        const scl_p = mlx.mlx_array_new_data(&[_]f32{scale}, &one_p, 1, .float32);
+        defer _ = mlx.mlx_array_free(scl_p);
+        if (qsaNaxRangeSplit(s, q, k, v, scl_p, blocks, &[_]c_int{ 1, hq, 16, 256 }, 2, gqa, 4)) |r_out| {
+            defer _ = mlx.mlx_array_free(r_out);
+            if (mlx.mlx_array_eval(r_out) != 0 or !qsaProbeAllFinite(s, r_out)) {
+                qsaNaxRangeMarkFailed("non-finite");
+            } else if (qsaProbeMaxAbsDiff(s, r_out, ref)) |max_r| {
+                if (!(max_r <= @max(1.5 * max_stock, QSA_NAX_PROBE_FLOOR))) qsaNaxRangeMarkFailed("probe mismatch");
+            } else {
+                qsaNaxRangeMarkFailed("diff unavailable");
+            }
+        } else |_| {
+            qsaNaxRangeMarkFailed("dispatch error");
+        }
+    }
     return true;
 }
 
@@ -396,27 +469,157 @@ pub fn qsaNaxAligned(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, block
 
 pub const QSA_NAX_SOURCE = kernelSource("plugins/qwen4_exp/kernels/qsa_nax.metal");
 pub const QSA_NAX_HEADER = kernelSource("plugins/qwen4_exp/kernels/qsa_nax_header.metal");
+pub const QSA_NAX_RANGE_HEADER = QSA_NAX_HEADER ++ "\n#define QSA_NAX_RANGE_SPLIT 1\n";
+pub const QSA_NAX_2SEG_HEADER = "#define QSA_TWO_SEG 1\n" ++ QSA_NAX_HEADER;
+pub const QSA_NAX_RANGE_COMBINE_SOURCE = kernelSource("plugins/qwen4_exp/kernels/qsa_nax_range_combine.metal");
 
-fn getQsaNaxKernel() !mlx.mlx_fast_metal_kernel {
+/// Minimum query rows and KV length where 1D KV-address-range SLC slicing engages on paired
+/// NAX prefill (`R=4` keeps each slice inside M5's SLC while balancing skewed real-world picks).
+pub const QSA_NAX_RANGE_MIN_Q: c_int = 512;
+/// Minimum KV length before SLC range-slicing engages: below 32K (~32 MB per KV head) the
+/// working set already fits in SLC and single-pass `msv_qsa_nax_precise` stays untouched
+/// (avoiding both extra transient memory and softmax reordering on <=32K prompts).
+pub const QSA_NAX_RANGE_MIN_KV: c_int = 32768;
+
+pub fn qsaNaxRangeSplitCount(q_len: c_int, kv_len: c_int, paired: bool) c_int {
+    if (qsa_nax_range_override) |v| if (!v) return 1;
+    if (!paired or q_len < QSA_NAX_RANGE_MIN_Q or kv_len < QSA_NAX_RANGE_MIN_KV) return 1;
+    return 4;
+}
+
+fn getQsaNaxRangeKernel() !mlx.mlx_fast_metal_kernel {
     if (!verifyQmmNaxAvailable()) return error.NaxUnavailable;
-    if (qsa_nax_kernel_cached) |kernel| return kernel;
+    if (qsa_nax_range_kernel_cached) |kernel| return kernel;
     const names = [_][*:0]const u8{ "q", "k", "v", "scl", "blocks" };
+    const outputs = [_][*:0]const u8{ "pacc", "pml" };
+    const in_vec = mlx.mlx_vector_string_new_data(&names, names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&outputs, outputs.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "msv_qsa_nax_range",
+        in_vec,
+        out_vec,
+        QSA_NAX_SOURCE,
+        QSA_NAX_RANGE_HEADER,
+        false,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    qsa_nax_range_kernel_cached = kernel;
+    return kernel;
+}
+
+fn getQsaNaxRangeCombineKernel() !mlx.mlx_fast_metal_kernel {
+    if (qsa_nax_range_combine_kernel_cached) |kernel| return kernel;
+    const names = [_][*:0]const u8{ "pacc", "pml" };
     const outputs = [_][*:0]const u8{"out"};
     const in_vec = mlx.mlx_vector_string_new_data(&names, names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&outputs, outputs.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const kernel = mlx.mlx_fast_metal_kernel_new(
-        "msv_qsa_nax_precise",
+        "msv_qsa_nax_range_combine",
         in_vec,
         out_vec,
-        QSA_NAX_SOURCE,
-        QSA_NAX_HEADER,
-        false,
+        QSA_NAX_RANGE_COMBINE_SOURCE,
+        "",
+        true,
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    qsa_nax_kernel_cached = kernel;
+    qsa_nax_range_combine_kernel_cached = kernel;
+    return kernel;
+}
+
+pub fn qsaNaxRangeSplit(
+    s: mlx.mlx_stream,
+    q_c: mlx.mlx_array,
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    scl: mlx.mlx_array,
+    b_c: mlx.mlx_array,
+    qs: []const c_int,
+    h_kv: c_int,
+    gqa: c_int,
+    nsplit: c_int,
+) !mlx.mlx_array {
+    const r_kern = try getQsaNaxRangeKernel();
+    const nq_grp = qsaGatherGroups(qs[2], true);
+    const r_cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(r_cfg);
+    const pacc_shape = [_]c_int{ qs[0], qs[1], qs[2], nsplit * 256 };
+    const pml_shape = [_]c_int{ qs[0], qs[1], qs[2], nsplit * 2 };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(r_cfg, &pacc_shape, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(r_cfg, &pml_shape, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(r_cfg, h_kv * nsplit * nq_grp * 32, 2, qs[0]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(r_cfg, 32, 2, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(r_cfg, "GQA", gqa));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(r_cfg, "PAIR", 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(r_cfg, "TOPK", QSA_NAX_TOPK));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(r_cfg, "PT", .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(r_cfg, "PV_TERMS", 2));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(r_cfg, "NSPLIT", nsplit));
+
+    const r_ins = [_]mlx.mlx_array{ q_c, k, v, scl, b_c };
+    const r_in_vec = mlx.mlx_vector_array_new_data(&r_ins, r_ins.len);
+    defer _ = mlx.mlx_vector_array_free(r_in_vec);
+    var r_outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(r_outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&r_outs, r_kern, r_in_vec, r_cfg, s));
+    if (mlx.mlx_vector_array_size(r_outs) != 2) return error.MetalKernelBadOutputCount;
+    var pacc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pacc);
+    var pml = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pml);
+    try mlx.check(mlx.mlx_vector_array_get(&pacc, r_outs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&pml, r_outs, 1));
+
+    const c_kern = try getQsaNaxRangeCombineKernel();
+    const nrows = qs[0] * qs[1] * qs[2];
+    const ntg = @divTrunc(nrows + 3, 4);
+    const c_cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c_cfg);
+    const o_shape = [_]c_int{ qs[0], qs[1], qs[2], 256 };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_cfg, &o_shape, 4, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_cfg, ntg * 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_cfg, "NSPLIT", nsplit));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_cfg, "NROWS", nrows));
+
+    const c_ins = [_]mlx.mlx_array{ pacc, pml };
+    const c_in_vec = mlx.mlx_vector_array_new_data(&c_ins, c_ins.len);
+    defer _ = mlx.mlx_vector_array_free(c_in_vec);
+    var c_outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(c_outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&c_outs, c_kern, c_in_vec, c_cfg, s));
+    if (mlx.mlx_vector_array_size(c_outs) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&out, c_outs, 0));
+    return out;
+}
+
+fn getQsaNaxKernel(two_seg: bool) !mlx.mlx_fast_metal_kernel {
+    if (!verifyQmmNaxAvailable()) return error.NaxUnavailable;
+    const cached = if (two_seg) &qsa_nax_2seg_kernel_cached else &qsa_nax_kernel_cached;
+    if (cached.*) |kk| return kk;
+    const input_names: []const [*:0]const u8 = if (two_seg) &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" } else &.{ "q", "k", "v", "scl", "blocks" };
+    const output_names = [_][*:0]const u8{"out"};
+    const in_vec = mlx.mlx_vector_string_new_data(input_names.ptr, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        if (two_seg) "msv_qsa_nax_precise_2seg" else "msv_qsa_nax_precise",
+        in_vec,
+        out_vec,
+        QSA_NAX_SOURCE,
+        if (two_seg) QSA_NAX_2SEG_HEADER else QSA_NAX_HEADER,
+        false, // K/V are cache views
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    cached.* = kernel;
     qsa_nax_kernel_builds += 1;
     return kernel;
 }
@@ -428,6 +631,7 @@ const QsaGatherCfgKey = struct {
     bk: c_int,
     ratio: c_int,
     nax: bool,
+    pair: bool,
     dtype: mlx.mlx_dtype,
 };
 var qsa_gather_cfgs = QsaCfgCache(QsaGatherCfgKey, 1){};
@@ -446,6 +650,35 @@ pub fn gatherQsa256(
     blocks: mlx.mlx_array,
     ratio: c_int,
 ) !?mlx.mlx_array {
+    return gatherQsa256Inner(s, q, null, null, k, v, scale, blocks, ratio);
+}
+
+/// Two-segment twin of `gatherQsa256`: reads `[0, pL)` from `pk`/`pv` and `[pL, pL + tL)` from `k`/`v`.
+pub fn gatherQsa256TwoSeg(
+    s: mlx.mlx_stream,
+    q: mlx.mlx_array,
+    pk: mlx.mlx_array,
+    pv: mlx.mlx_array,
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    scale: f32,
+    blocks: mlx.mlx_array,
+    ratio: c_int,
+) !?mlx.mlx_array {
+    return gatherQsa256Inner(s, q, pk, pv, k, v, scale, blocks, ratio);
+}
+
+fn gatherQsa256Inner(
+    s: mlx.mlx_stream,
+    q: mlx.mlx_array,
+    pk_opt: ?mlx.mlx_array,
+    pv_opt: ?mlx.mlx_array,
+    k: mlx.mlx_array,
+    v: mlx.mlx_array,
+    scale: f32,
+    blocks: mlx.mlx_array,
+    ratio: c_int,
+) !?mlx.mlx_array {
     if (!qsaGatherEnabled()) return null;
     if (!mlx.streamIsGpu(s)) return null;
     if (blocks.ctx == null or mlx.mlx_array_ndim(blocks) != 3 or mlx.mlx_array_dtype(blocks) != .int32) return null;
@@ -458,10 +691,27 @@ pub fn gatherQsa256(
     if (ks[1] <= 0 or @rem(qs[1], ks[1]) != 0) return null;
     const gqa: c_int = @divTrunc(qs[1], ks[1]);
     if (gqa > 64) return null;
-    if (ks[2] < qs[2] or ks[2] != vs[2] or ks[1] != vs[1] or ks[0] != qs[0] or vs[0] != qs[0]) return null;
+    if (ks[2] != vs[2] or ks[1] != vs[1] or ks[0] != qs[0] or vs[0] != qs[0]) return null;
     if (bs[0] != qs[0] or bs[1] != qs[2] or bs[2] <= 0) return null;
     if (ratio <= 0) return null;
     if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(k) != .bfloat16 or mlx.mlx_array_dtype(v) != .bfloat16) return null;
+
+    var total_kv: c_int = ks[2];
+    const two_seg = pk_opt != null;
+    if (two_seg) {
+        const pk = pk_opt.?;
+        const pv = pv_opt orelse return null;
+        if (pk.ctx == null or pv.ctx == null) return null;
+        if (mlx.mlx_array_ndim(pk) != 4 or mlx.mlx_array_ndim(pv) != 4) return null;
+        if (mlx.mlx_array_dtype(pk) != .bfloat16 or mlx.mlx_array_dtype(pv) != .bfloat16) return null;
+        const pks = mlx.getShape(pk);
+        if (!std.mem.eql(c_int, pks, mlx.getShape(pv))) return null;
+        if (pks[0] != qs[0] or pks[1] != ks[1] or pks[2] <= 0 or pks[3] != 256) return null;
+        if (ks[2] <= 0) return null;
+        if (!attn256Base16Aligned(pk) or !attn256Base16Aligned(pv)) return null;
+        total_kv += pks[2];
+    }
+    if (total_kv < qs[2]) return null;
 
     // K/V stage through `uint4` loads in the stock kernel: an unaligned
     // materialized view base reads wrong values; decline and the caller's
@@ -476,7 +726,8 @@ pub fn gatherQsa256(
     try mlx.check(mlx.mlx_contiguous(&b_c, blocks, false, s));
 
     qsaNaxArm();
-    const nax_aligned = qsaNaxAligned(q_c, k, v, b_c);
+    const nax_aligned = qsaNaxAligned(q_c, k, v, b_c) and
+        (!two_seg or qsaNaxAligned(q_c, pk_opt.?, pv_opt.?, b_c));
     var use_nax = nax_aligned and ratio == QSA_NAX_RATIO and qs[0] == 1 and ks[1] == 2 and bs[2] == QSA_NAX_TOPK and
         qsaNaxEnabled() and qsaNaxEligible(
         mlx.mlx_array_dtype(q),
@@ -488,23 +739,38 @@ pub fn gatherQsa256(
     );
     const kernel = blk: {
         if (use_nax) {
-            break :blk getQsaNaxKernel() catch {
-                qsa_nax_probe_state.store(1, .release);
+            break :blk getQsaNaxKernel(two_seg) catch {
+                qsa_nax_probe_shared.get().store(1, .release);
                 use_nax = false;
-                break :blk getAttnQsa256Kernel() catch return null;
+                break :blk getAttnQsa256Kernel(two_seg) catch return null;
             };
         }
-        break :blk getAttnQsa256Kernel() catch return null;
+        break :blk getAttnQsa256Kernel(two_seg) catch return null;
     };
+    const paired = if (use_nax) qsaNaxPaired(gqa) else qsaStockPaired(gqa, bs[2], ratio);
     qsa_gather_used_nax = use_nax;
-    qsa_gather_used_pair = use_nax and qsaNaxPaired(gqa);
+    qsa_gather_used_pair = paired;
     const one = [_]c_int{1};
     const scl_data = [_]f32{scale};
     const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    const nsg = qsaGatherNsg(use_nax, gqa);
+    if (use_nax and !qsaNaxRangeFailed()) {
+        const r_nsplit = qsaNaxRangeSplitCount(qs[2], ks[2], paired);
+        if (r_nsplit > 1) {
+            if (qsaNaxRangeSplit(s, q_c, k, v, scl, b_c, qs, ks[1], gqa, r_nsplit)) |out| {
+                if (!qsa_nax_range_logged) {
+                    qsa_nax_range_logged = true;
+                    log.info("[qsa-gather] engaged: msv_qsa_nax_range (paired, R={d}) S={d} kv={d} blocks={d}\n", .{ r_nsplit, qs[2], ks[2], bs[2] });
+                }
+                return out;
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
+                qsaNaxRangeMarkFailed(@errorName(err));
+            }
+        }
+    }
+    const nsg = qsaGatherNsg(use_nax, paired, gqa);
     const bk: c_int = if (use_nax) 32 else qsaGatherBk();
-    const paired = use_nax and qsaNaxPaired(gqa);
     const key = QsaGatherCfgKey{
         .q_shape = ShapeKey.from(qs),
         .h_kv = ks[1],
@@ -512,6 +778,7 @@ pub fn gatherQsa256(
         .bk = bk,
         .ratio = ratio,
         .nax = use_nax,
+        .pair = paired,
         .dtype = .bfloat16,
     };
     const cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_gather_cfgs.get(key) orelse blk: {
@@ -526,13 +793,20 @@ pub fn gatherQsa256(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio));
         if (use_nax) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa));
-        if (use_nax) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "PAIR", @intFromBool(paired)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "PAIR", @intFromBool(paired)));
         qsa_gather_cfgs.put(key, .{config});
         break :blk .{config};
     };
 
-    const inputs_arr = [_]mlx.mlx_array{ q_c, k, v, scl, b_c };
-    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    var inputs_buf: [7]mlx.mlx_array = undefined;
+    const n_ins: usize = if (two_seg) blk: {
+        inputs_buf = .{ q_c, pk_opt.?, pv_opt.?, k, v, scl, b_c };
+        break :blk 7;
+    } else blk: {
+        inputs_buf[0..5].* = .{ q_c, k, v, scl, b_c };
+        break :blk 5;
+    };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_buf, n_ins);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
@@ -542,18 +816,20 @@ pub fn gatherQsa256(
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
     const engaged_bit: u5 = qsaEngagedBit(.prefill_gather, qs[2]) + @as(u5, if (use_nax) 16 else 0);
     if (arms.qsa_engaged_bits.take(engaged_bit)) {
-        const tgmem: usize = if (paired)
+        const tgmem: usize = if (use_nax and paired)
             qsa_nax_pair_tg_bytes
         else if (use_nax)
             2 * 8 * 32 * 4
+        else if (paired)
+            qsa_pair_tg_bytes
         else
-            @as(usize, @intCast(bk + 8)) * 256 * 2;
+            qsaGatherTileBytes(bk);
         if (use_nax) {
             qsa_gather_engaged_nax += 1;
-            log.info("[qsa-gather] engaged: msv_qsa_nax_precise{s} S={d} kv={d} blocks={d} bk={d} tgmem={d}\n", .{ if (paired) " (paired)" else "", qs[2], ks[2], bs[2], bk, tgmem });
+            log.info("[qsa-gather] engaged: msv_qsa_nax_precise{s} S={d} kv={d} blocks={d} bk={d} tgmem={d}\n", .{ if (paired) " (paired)" else "", qs[2], total_kv, bs[2], bk, tgmem });
         } else {
             qsa_gather_engaged_stock += 1;
-            log.info("[qsa-gather] engaged: msv_attn_qsa256 S={d} kv={d} blocks={d} bk={d} tgmem={d}\n", .{ qs[2], ks[2], bs[2], bk, tgmem });
+            log.info("[qsa-gather] engaged: msv_attn_qsa256{s} S={d} kv={d} blocks={d} bk={d} tgmem={d}\n", .{ if (paired) " (paired)" else "", qs[2], total_kv, bs[2], bk, tgmem });
         }
     }
     return out;
@@ -719,7 +995,7 @@ test "qsa prefill floor: the NAX floor only where the tensor-unit kernel serves,
 }
 
 pub fn qsaNaxProbeReset() void {
-    qsa_nax_probe_state.store(0, .release);
+    qsa_nax_probe_shared.get().store(0, .release);
 }
 
 pub fn qsaNaxKernelBuilds() usize {
@@ -1172,6 +1448,51 @@ test "gatherQsa256 NAX: Qwen4's 16 heads pair two tokens a tile, odd counts and 
         defer fx.deinit();
         try qsaNaxAssertNoWorseThanStock(s, q, k, v, 1.0 / 16.0, fx.blocks, 4, 4.9e-4);
         try std.testing.expect(qsa_gather_used_pair);
+    }
+}
+
+test "gatherQsa256: Qwen4's 16 heads pair two queries a stock threadgroup, no worse than one query a threadgroup" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    try std.testing.expect(qsaStockPaired(8, 512, 4) and !qsaStockPaired(12, 512, 4) and !qsaStockPaired(8, 256, 4));
+    transformer.qsa_gather_override = true;
+    defer transformer.qsa_gather_override = null;
+    const saved_nax = qsa_nax_override;
+    const saved_pair = qsa_pair_override;
+    defer {
+        qsa_nax_override = saved_nax;
+        qsa_pair_override = saved_pair;
+    }
+    qsa_nax_override = false;
+    var prng = std.Random.DefaultPrng.init(0x9a1f);
+    const rnd = prng.random();
+    // Every block visible to both (101 keys), an odd count's last query alone, full selections overlapping little
+    // (8192 keys), and a pair whose first query has no tail keys while its second has one.
+    for ([_][2]c_int{ .{ 41, 101 }, .{ 16, 2153 }, .{ 17, 8192 }, .{ 2, 2057 } }) |dims| {
+        const qL = dims[0];
+        const kL = dims[1];
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, qL, 256 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+        defer _ = mlx.mlx_array_free(v);
+        var fx = try QsaBlockFixture.build(rnd, qL, kL, 512, 4);
+        defer fx.deinit();
+        const ref = try qsaGatherF32Reference(q, k, v, 1.0 / 16.0, fx.blocks, 4, s);
+        defer _ = mlx.mlx_array_free(ref);
+        qsa_pair_override = false;
+        const single = (try gatherQsa256(s, q, k, v, 1.0 / 16.0, fx.blocks, 4)) orelse return error.GatherDeclined;
+        defer _ = mlx.mlx_array_free(single);
+        try std.testing.expect(!qsa_gather_used_pair);
+        qsa_pair_override = true;
+        const paired = (try gatherQsa256(s, q, k, v, 1.0 / 16.0, fx.blocks, 4)) orelse return error.GatherDeclined;
+        defer _ = mlx.mlx_array_free(paired);
+        try std.testing.expect(qsa_gather_used_pair and !qsa_gather_used_nax);
+        const max_single = try attn256MaxDiff(single, ref, s);
+        const max_pair = try attn256MaxDiff(paired, ref, s);
+        try std.testing.expect(max_pair <= @max(1.5 * max_single, 4.9e-4));
     }
 }
 

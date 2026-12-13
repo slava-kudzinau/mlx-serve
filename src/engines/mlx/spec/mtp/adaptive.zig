@@ -311,8 +311,11 @@ pub fn mtpSerialProbeEarned(module_head: bool, low_streak: u32) bool {
 }
 
 pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
+    // While DFlash is standby on this request, MTP cannot drop into serial ticks that omit
+    // DFlash layer capture (every round must keep `dflash_ctx` aligned with the trunk).
+    if (self.dflash != null and self.dflash_ctx != null) return false;
     // Read after the plan (m_lo is the width it prices) and before the width trial.
-    if (        self.mtpAdaptiveArchEligible() and
+    if (self.mtpAdaptiveArchEligible() and
         mtpAdaptiveKvEligible(kv_len, MTP_ADAPTIVE_MIN_KV))
     {
         const t = &self.xfm.round_cost;
@@ -354,7 +357,6 @@ pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
 }
 
 // ── tests ──
-
 
 test "mtpAdaptiveVoteFor: a switch needs BOTH measured prices past the margin" {
     const G = Generator;

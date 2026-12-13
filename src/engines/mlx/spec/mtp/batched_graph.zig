@@ -10,7 +10,6 @@ const seedKey = @import("../../sampling/lazy.zig").seedKey;
 const verifyRows2d = @import("../../sampling/spec_sampling.zig").verifyRows2d;
 const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
 
-
 /// Batched accept/correction graph for one stochastic round. Replaces
 /// the per-position construction — m single-element gathers + concat
 /// for accept_p (again for accept_q under sharp drafts) and 1+m
@@ -417,7 +416,6 @@ pub fn mtpBatchedLossyGraph(
 
 // ── tests ──
 
-
 test "batched corrections: point-mass residuals sample deterministically, accept vec gathers draft probs" {
     const s = mlx.gpuStream();
     // V=4, m=2. Row residuals are POINT MASSES so the batched categorical
@@ -569,6 +567,7 @@ test "a prompt-lookup draft is kept only as often as sampling would keep it unde
     const drafts = [_]mlx.mlx_array{draft};
 
     var g: Generator = undefined;
+    g.penalty_counts = .{};
     g.mtp_accept_graph = Generator.mtpBatchedTypicalGraph;
     g.mtp_accept_prefix = mtp_acceptance.typicalPrefix;
     g.mtp_accept_param = .{ .value = 0.2 };
@@ -757,4 +756,3 @@ test "batched corrections: NaN in proposal does not emit token 0 and falls back 
     try testing.expectEqual(@as(i32, 3), corr[1]);
     try testing.expectEqual(@as(i32, 1), corr[2]);
 }
-

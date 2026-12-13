@@ -15,6 +15,10 @@ const loop_spec = @import("../../sdk/weights/loop_spec.zig");
 
 pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" };
 
+/// Coarse readout width for Qwen4's MTP draft rerank: exact top-32 trunk rescoring makes the
+/// shortlist width-insensitive, so 2-bit preserves acceptance while cutting coarse head reads.
+pub const QWEN4_DRAFT_HEAD_BITS: u8 = 2;
+
 pub fn isModelType(t: []const u8) bool {
     for (model_types) |m| if (std.mem.eql(u8, t, m)) return true;
     return false;
@@ -403,7 +407,7 @@ pub fn checkServed(cfg: std.json.ObjectMap) ParseError!void {
 
 /// Keys of another family's shapes the engine's generic block would read into fields this arch never serves.
 const foreign_keys = [_][]const u8{
-    "use_bidirectional_attention", "global_head_dim", "num_global_key_value_heads", "num_kv_shared_layers",
+    "use_bidirectional_attention", "global_head_dim",         "num_global_key_value_heads",  "num_kv_shared_layers",
     "attention_k_eq_v",            "final_logit_softcapping", "hidden_size_per_layer_input", "top_k_experts",
 };
 const foreign_root_keys = [_][]const u8{ "pooling_mode", "audio_config", "audio_token_id", "boa_token_id", "eoa_token_index", "eoa_token_id" };
@@ -619,8 +623,8 @@ fn parseVisionConfig(c: *Config, root: std.json.ObjectMap) ParseError!void {
     c.has_vision = true;
     const vc = vv.object;
     const ints = .{
-        .{ "hidden_size", "vision_hidden_size" },          .{ "num_hidden_layers", "vision_num_layers" },
-        .{ "num_attention_heads", "vision_num_heads" },    .{ "head_dim", "vision_head_dim" },
+        .{ "hidden_size", "vision_hidden_size" },           .{ "num_hidden_layers", "vision_num_layers" },
+        .{ "num_attention_heads", "vision_num_heads" },     .{ "head_dim", "vision_head_dim" },
         .{ "global_head_dim", "vision_head_dim" },          .{ "intermediate_size", "vision_intermediate_size" },
         .{ "patch_size", "vision_patch_size" },             .{ "pooling_kernel_size", "vision_pooling_kernel" },
         .{ "default_output_length", "vision_soft_tokens" }, .{ "position_embedding_size", "vision_position_embedding_size" },
@@ -640,9 +644,9 @@ fn parseQwenVision(c: *Config, root: std.json.ObjectMap, cfg: std.json.ObjectMap
         c.qwen_vision = true;
         const vc = vv.object;
         const ints = .{
-            .{ "depth", "qv_depth" },                       .{ "hidden_size", "qv_hidden" },          .{ "num_heads", "qv_heads" },
-            .{ "intermediate_size", "qv_intermediate" },    .{ "patch_size", "qv_patch" },            .{ "temporal_patch_size", "qv_temporal_patch" },
-            .{ "spatial_merge_size", "qv_merge" },          .{ "num_position_embeddings", "qv_num_pos_emb" }, .{ "out_hidden_size", "qv_out_hidden" },
+            .{ "depth", "qv_depth" },                    .{ "hidden_size", "qv_hidden" },                  .{ "num_heads", "qv_heads" },
+            .{ "intermediate_size", "qv_intermediate" }, .{ "patch_size", "qv_patch" },                    .{ "temporal_patch_size", "qv_temporal_patch" },
+            .{ "spatial_merge_size", "qv_merge" },       .{ "num_position_embeddings", "qv_num_pos_emb" }, .{ "out_hidden_size", "qv_out_hidden" },
         };
         inline for (ints) |kf| try readU32If(vc, kf[0], &@field(c, kf[1]));
         if (c.qv_heads != 0) c.qv_head_dim = c.qv_hidden / c.qv_heads;
@@ -1058,6 +1062,7 @@ pub fn facts(c: *Config) abi.Parsed {
         // the target's own temperature.
         .policy = .{ .drafter_ok = false, .mtp_group_solo = true, .draft_temperature = 1.0 },
     };
+    p.mtp_coarse_bits = QWEN4_DRAFT_HEAD_BITS;
     p.placeholder_ids = .{
         .image = c.image_token_id,
         .video = c.video_token_id,

@@ -84,24 +84,42 @@ pub const KV_ATTN_AUTO_CROSSOVER_TOKENS: usize = 8192;
 
 /// Pure resolution core (unit-tested): explicit per-request choice >
 /// server mode; `auto` = fused iff the request's EFFECTIVE cache scheme is
-/// .affine and the prompt clears the crossover.
-pub fn resolveKvAttnFusedPure(mode: KvAttnMode, explicit: ?bool, prompt_len: usize, scheme: kv_quant_mod.Scheme) bool {
+/// .affine and the prompt clears `crossover`.
+pub fn resolveKvAttnFusedPureAt(mode: KvAttnMode, explicit: ?bool, prompt_len: usize, scheme: kv_quant_mod.Scheme, crossover: usize) bool {
     if (explicit) |e| return e;
     return switch (mode) {
         .dense => false,
         .fused => true,
-        .auto => scheme == .affine and prompt_len >= KV_ATTN_AUTO_CROSSOVER_TOKENS,
+        .auto => scheme == .affine and prompt_len >= crossover,
     };
 }
 
-/// Wrapper reading the live server config + scheduler default scheme.
-/// Exact decode (a DFlash drafter bound) reads every row through `row_attn`
-/// over the dense view: the packed kernels neither take a draft tree's mask
-/// nor give a serial step and a verify row the same bits.
-pub fn resolveKvAttnFused(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) bool {
-    if (config.rowExactDecode()) return false;
+pub fn resolveKvAttnFusedPure(mode: KvAttnMode, explicit: ?bool, prompt_len: usize, scheme: kv_quant_mod.Scheme) bool {
+    return resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, KV_ATTN_AUTO_CROSSOVER_TOKENS);
+}
+
+pub const KvAttnFlags = struct {
+    fused: bool,
+    verify_fused: bool,
+};
+
+/// Resolve both non-verify and open-verify packed KV read flags in one pass.
+/// Exact decode (a DFlash drafter bound) reads every row through `row_attn` over the dense view;
+/// otherwise `verify_fused` honors a plugin-declared `kv_attn_auto_crossover` in `auto` mode
+/// while `fused` stays at `KV_ATTN_AUTO_CROSSOVER_TOKENS`.
+pub fn resolveKvAttnFlags(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) KvAttnFlags {
+    if (config.rowExactDecode()) return .{ .fused = false, .verify_fused = false };
     const scheme: kv_quant_mod.Scheme = (kv_override orelse configuredKvQuantFor(config)).scheme;
-    return resolveKvAttnFusedPure(http_server.serverState().server_config.kv_attn_mode, explicit, prompt_len, scheme);
+    const mode = http_server.serverState().server_config.kv_attn_mode;
+    const verify_crossover = config.kv_attn_auto_crossover orelse KV_ATTN_AUTO_CROSSOVER_TOKENS;
+    return .{
+        .fused = resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, KV_ATTN_AUTO_CROSSOVER_TOKENS),
+        .verify_fused = resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, verify_crossover),
+    };
+}
+
+pub fn resolveKvAttnFused(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) bool {
+    return resolveKvAttnFlags(config, explicit, prompt_len, kv_override).fused;
 }
 
 /// Per-request `kv_attn_mode` body field: "fused" | "dense" force the read
@@ -249,7 +267,7 @@ fn admitMtpForCtxWith(max: u32, enable_mtp: bool, prompt_tokens: usize) bool {
 /// the same role for LoadParams.
 ///
 /// Serve paths whose decode never routes through the PLD-capable generator
-/// (media gen, ds4, llama.cpp) take `.off`: the field is dead weight there,
+/// (media gen, llama.cpp) take `.off`: the field is dead weight there,
 /// and saying so once beats five hand-written `false`s that read like a
 /// decision but drift like a typo.
 pub const PldDefaults = struct {
@@ -305,7 +323,13 @@ pub fn requestEnableDrafter(explicit: ?std.json.Value, gemma_loaded: bool, dflas
     return !archBlocksAssistantSidecar(has_hybrid_layers, dflash_loaded);
 }
 
-pub const RequestSpec = struct { use_mtp: bool, use_drafter: bool, use_pld: bool };
+pub const RequestSpec = struct {
+    use_mtp: bool,
+    use_drafter: bool,
+    use_pld: bool,
+    /// Resident MTP head rides alongside DFlash for automatic mid-request handoff.
+    use_mtp_standby: bool = false,
+};
 
 /// Generation requests between the router and their response's end (`router.handleConnection`).
 pub var text_gen_live = std.atomic.Value(u32).init(0);
@@ -350,6 +374,7 @@ pub fn requestSpecModes(
         .use_mtp = use_mtp,
         .use_drafter = use_drafter,
         .use_pld = !use_mtp and !use_drafter and spec_ok and enable_pld,
+        .use_mtp_standby = use_dflash and enable_mtp and mtp_loaded,
     };
 }
 
@@ -511,6 +536,31 @@ test "resolveKvAttnFused: exact decode never reads packed KV, even when a reques
     try std.testing.expect(resolveKvAttnFused(&cfg, true, 8192, kv8));
 }
 
+test "resolveKvAttnFlags: plugin-declared crossover applies only to verify widths, keeping single-row at host default" {
+    const t = std.testing;
+    const prev = http_server.serverState().server_config.kv_attn_mode;
+    defer http_server.serverState().server_config.kv_attn_mode = prev;
+    http_server.serverState().server_config.kv_attn_mode = .auto;
+    const kv8 = kv_quant_mod.KVQuantConfig.affine(8);
+
+    var cfg = model_mod.ModelConfig{};
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = true, .verify_fused = true }, resolveKvAttnFlags(&cfg, null, KV_ATTN_AUTO_CROSSOVER_TOKENS, kv8));
+
+    cfg.kv_attn_auto_crossover = 0;
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = true }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, false, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, null, 32, kv_quant_mod.KVQuantConfig.dense));
+    http_server.serverState().server_config.kv_attn_mode = .dense;
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    http_server.serverState().server_config.kv_attn_mode = .fused;
+    try t.expectEqual(KvAttnFlags{ .fused = true, .verify_fused = true }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    cfg.model_type = "qwen3_5";
+    cfg.row_exact_covered = true;
+    cfg.dflash_bound = true;
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, true, 8192, kv8));
+}
+
 test "resolveKvAttnFusedPure: explicit > mode; auto keys on scheme + crossover" {
     const t = std.testing;
     // Explicit per-request choice outranks every mode.
@@ -525,6 +575,10 @@ test "resolveKvAttnFusedPure: explicit > mode; auto keys on scheme + crossover" 
     try t.expect(!resolveKvAttnFusedPure(.auto, null, KV_ATTN_AUTO_CROSSOVER_TOKENS - 1, .affine));
     // Auto never engages off (no triples to consume).
     try t.expect(!resolveKvAttnFusedPure(.auto, null, 1 << 20, .off));
+    // Custom crossover (e.g. 0 declared by a plugin) honors mode and explicit opt-out.
+    try t.expect(resolveKvAttnFusedPureAt(.auto, null, 32, .affine, 0));
+    try t.expect(!resolveKvAttnFusedPureAt(.dense, null, 32, .affine, 0));
+    try t.expect(!resolveKvAttnFusedPureAt(.auto, false, 32, .affine, 0));
 }
 
 test "MTP drafts by default on Metal and CUDA, and only when asked elsewhere" {
@@ -578,7 +632,7 @@ test "loop_depth: parseLoopDepthField and resolveRequestLoopDepth cover all spec
     }
     for ([_][]const u8{
         "{\"loop_depth\": \"2\"}", "{\"loop_depth\": 2.5}", "{\"loop_depth\": true}",
-        "{\"loop_depth\": []}",   "{\"loop_depth\": {}}",
+        "{\"loop_depth\": []}",    "{\"loop_depth\": {}}",
         "{\"loop_depth\": 9223372036854775808}", // past i64: arrives as .number_string
     }) |body| {
         var parsed = try std.json.parseFromSlice(std.json.Value, t, body, .{});
@@ -588,14 +642,14 @@ test "loop_depth: parseLoopDepthField and resolveRequestLoopDepth cover all spec
 
     // Resolve: every row of the story spec's tables.
     const rows = [_]struct { max: u32, req: ?i64, word: ?[]const u8, off: bool, map: bool, expect: u32 }{
-        .{ .max = 0, .req = null, .word = "low", .off = false, .map = true, .expect = 0 },    // no adapter: stock
-        .{ .max = 0, .req = 1, .word = null, .off = false, .map = true, .expect = 0 },       // explicit 1 on a non-looped model
-        .{ .max = 1, .req = 1, .word = null, .off = false, .map = true, .expect = 0 },       // stock depth on a non-looped model
-        .{ .max = 3, .req = 1, .word = "high", .off = false, .map = true, .expect = 1 },     // explicit loop_depth beats effort
-        .{ .max = 3, .req = 2, .word = "low", .off = true, .map = true, .expect = 2 },       // explicit loop_depth beats the opt-out
-        .{ .max = 3, .req = 3, .word = "low", .off = false, .map = true, .expect = 0 },      // == T_max: the default path
-        .{ .max = 3, .req = null, .word = null, .off = true, .map = true, .expect = 1 },     // explicit thinking-off maps to T=1
-        .{ .max = 3, .req = null, .word = null, .off = false, .map = true, .expect = 0 },    // omitted keeps T_max
+        .{ .max = 0, .req = null, .word = "low", .off = false, .map = true, .expect = 0 }, // no adapter: stock
+        .{ .max = 0, .req = 1, .word = null, .off = false, .map = true, .expect = 0 }, // explicit 1 on a non-looped model
+        .{ .max = 1, .req = 1, .word = null, .off = false, .map = true, .expect = 0 }, // stock depth on a non-looped model
+        .{ .max = 3, .req = 1, .word = "high", .off = false, .map = true, .expect = 1 }, // explicit loop_depth beats effort
+        .{ .max = 3, .req = 2, .word = "low", .off = true, .map = true, .expect = 2 }, // explicit loop_depth beats the opt-out
+        .{ .max = 3, .req = 3, .word = "low", .off = false, .map = true, .expect = 0 }, // == T_max: the default path
+        .{ .max = 3, .req = null, .word = null, .off = true, .map = true, .expect = 1 }, // explicit thinking-off maps to T=1
+        .{ .max = 3, .req = null, .word = null, .off = false, .map = true, .expect = 0 }, // omitted keeps T_max
         .{ .max = 3, .req = null, .word = "none", .off = false, .map = true, .expect = 1 },
         .{ .max = 3, .req = null, .word = "off", .off = false, .map = true, .expect = 1 },
         .{ .max = 3, .req = null, .word = "minimal", .off = false, .map = true, .expect = 1 },
@@ -604,13 +658,13 @@ test "loop_depth: parseLoopDepthField and resolveRequestLoopDepth cover all spec
         .{ .max = 3, .req = null, .word = "medium", .off = true, .map = true, .expect = 2 }, // word beats the opt-out
         .{ .max = 2, .req = null, .word = "medium", .off = false, .map = true, .expect = 0 }, // min(2, 2) == T_max
         .{ .max = 3, .req = null, .word = "high", .off = false, .map = true, .expect = 0 },
-        .{ .max = 3, .req = null, .word = "high", .off = true, .map = true, .expect = 0 },   // word beats the opt-out
+        .{ .max = 3, .req = null, .word = "high", .off = true, .map = true, .expect = 0 }, // word beats the opt-out
         .{ .max = 3, .req = null, .word = "xhigh", .off = false, .map = true, .expect = 0 },
         .{ .max = 3, .req = null, .word = "max", .off = false, .map = true, .expect = 0 },
         .{ .max = 3, .req = null, .word = "ultra", .off = false, .map = true, .expect = 0 },
         .{ .max = 3, .req = null, .word = "custom_unknown", .off = false, .map = true, .expect = 0 },
-        .{ .max = 3, .req = null, .word = "low", .off = false, .map = false, .expect = 0 },  // mapping off keeps T_max
-        .{ .max = 3, .req = 1, .word = "high", .off = false, .map = false, .expect = 1 },    // explicit works with mapping off
+        .{ .max = 3, .req = null, .word = "low", .off = false, .map = false, .expect = 0 }, // mapping off keeps T_max
+        .{ .max = 3, .req = 1, .word = "high", .off = false, .map = false, .expect = 1 }, // explicit works with mapping off
     };
     for (rows) |r| {
         try testing.expectEqual(r.expect, try resolveRequestLoopDepth(r.max, r.req, r.word, r.off, r.map));
@@ -621,7 +675,8 @@ test "loop_depth: parseLoopDepthField and resolveRequestLoopDepth cover all spec
         .{ .max = 0, .req = 0 }, .{ .max = 0, .req = -1 },
         .{ .max = 1, .req = 0 }, .{ .max = 1, .req = -1 },
         .{ .max = 0, .req = 2 }, .{ .max = 1, .req = 2 },
-        .{ .max = 3, .req = 0 }, .{ .max = 3, .req = -1 }, .{ .max = 3, .req = 4 },
+        .{ .max = 3, .req = 0 }, .{ .max = 3, .req = -1 },
+        .{ .max = 3, .req = 4 },
     };
     for (bad) |b| {
         try testing.expectError(error.InvalidLoopDepth, resolveRequestLoopDepth(b.max, b.req, null, false, true));
@@ -647,4 +702,21 @@ test "loop_depth: formatLoopDepthLog formats active T/T_max and source, silent o
     try testing.expectEqualStrings("  loop_depth=T1/3 (thinking-off)\n", formatLoopDepthLog(&buf, 3, 1, null, null, true).?);
     try testing.expectEqualStrings("  loop_depth=T2/3 (explicit)\n", formatLoopDepthLog(&buf, 3, 2, 2, "low", true).?);
     try testing.expectEqualStrings("  loop_depth=T3/3 (explicit)\n", formatLoopDepthLog(&buf, 3, 0, 3, "low", true).?);
+}
+
+test "requestSpecModes: arms standby MTP alongside DFlash iff solo and enable_mtp is true" {
+    const both = requestSpecModes(false, true, true, false, true, true, false, 0, false);
+    try std.testing.expect(both.use_drafter and !both.use_mtp and both.use_mtp_standby);
+
+    // Explicit enable_mtp=false keeps DFlash pure with no standby MTP.
+    const no_mtp = requestSpecModes(false, true, false, false, true, true, false, 0, false);
+    try std.testing.expect(no_mtp.use_drafter and !no_mtp.use_mtp and !no_mtp.use_mtp_standby);
+
+    // Concurrent company yields DFlash to batched MTP directly (not standby).
+    const company = requestSpecModes(false, true, true, false, true, true, false, 0, true);
+    try std.testing.expect(!company.use_drafter and company.use_mtp and !company.use_mtp_standby);
+
+    // Gemma drafter (non-DFlash) does not arm standby MTP.
+    const gemma = requestSpecModes(false, true, true, true, false, true, false, 0, false);
+    try std.testing.expect(!gemma.use_mtp_standby);
 }

@@ -2392,7 +2392,7 @@ pub const Model = struct {
                 for (0..hidden) |r| @memcpy(fc2_slice[r * k ..][0..k], fc2[r * ffn + c0 ..][0..k]);
                 // `up` carries the fp16 range scale for the whole program.
                 for (up_slice, fused[up_base + r0 ..][0..kh]) |*d, v| d.* = v / ane.OUT_PLANE_SCALE;
-                eng.addMlpLayer(u, i, fused[r0..][0..kh], up_slice, fc2_slice) catch |err| {
+                eng.addMlpLayer(u, i, k, fused[r0..][0..kh], up_slice, fc2_slice) catch |err| {
                     log.warn("[ane] block {d} unit {d} enqueue failed ({s})\n", .{ i, u, @errorName(err) });
                     break;
                 };
@@ -7940,8 +7940,8 @@ test "minimax h3: split Q/K/V runs each projection, factored or not, and lands i
     defer w.deinit();
     const shapes = [_]struct { name: []const u8, shape: [2]c_int }{
         .{ .name = "attn.q_proj.down.weight", .shape = .{ 16, 64 } }, .{ .name = "attn.q_proj.up.weight", .shape = .{ 64, 16 } },
-        .{ .name = "attn.k_proj.weight", .shape = .{ 64, 64 } },
-        .{ .name = "attn.v_proj.down.weight", .shape = .{ 32, 64 } }, .{ .name = "attn.v_proj.up.weight", .shape = .{ 64, 32 } },
+        .{ .name = "attn.k_proj.weight", .shape = .{ 64, 64 } },      .{ .name = "attn.v_proj.down.weight", .shape = .{ 32, 64 } },
+        .{ .name = "attn.v_proj.up.weight", .shape = .{ 64, 32 } },
     };
     for (shapes, 0..) |e, i| try w.map.put(try a.dupe(u8, e.name), try randomNormal(&e.shape, 40 + i, .float32, s));
     const x = try randomNormal(&[_]c_int{ 5, 64 }, 7, .float32, s);

@@ -16,7 +16,6 @@ const logitsStepProposal = @import("../../sampling/spec_sampling.zig").logitsSte
 const proposalTestRead = @import("../../sampling/spec_sampling.zig").proposalTestRead;
 const shortlistStepProposal = @import("../../sampling/spec_sampling.zig").shortlistStepProposal;
 
-
 // ── MTP adaptive depth ──
 // Unlike the drafter's binary gate, the MTP head has a useful fallback
 // BETWEEN "full depth" and "off": depth 1. Measured on Qwen3.6-27B
@@ -244,7 +243,6 @@ pub const MTP_EV_EXPLORE_MIN_R: f32 = 1.10;
 
 // ── tests ──
 
-
 test "greedy tail: depth 0 hands the verify its sampled density, a later depth the one-hot at its argmax" {
     // Bar: off the shortlist and off the full logits alike, each depth's q is the proposal its `[1]` draft came from.
     if (mlx.noGpuBackend()) return;
@@ -400,6 +398,7 @@ test "mtpDraftGreedyAt: the greedy tail samples depth 0 only; a greedy request d
 
 test "greedy tail: an argmax draft consumes no draw index (mtpSamplingDraw)" {
     var g: Generator = undefined;
+    g.penalty_counts = .{};
     g.sampling = .{ .temperature = 1.0, .seed = 3, .draw = 5 };
     const greedy = g.mtpSamplingDraw(.{ .temperature = 0.0, .seed = 3 });
     try testing.expectEqual(@as(u64, 0), greedy.draw);

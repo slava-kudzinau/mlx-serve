@@ -8,7 +8,7 @@ const std = @import("std");
 const abi = @import("../abi/host.zig");
 const env = @import("../env.zig");
 const mlx = @import("../mlx/ffi.zig");
-const impl = @import("plugin_host_impl.zig");
+const impl = @import("../sdk/host_process.zig");
 
 const testing = std.testing;
 const has_shims = @import("builtin").os.tag == .macos;
@@ -26,7 +26,7 @@ fn active() usize {
 
 fn uninit(shape: []const i32, dt: mlx.mlx_dtype) !mlx.mlx_array {
     var out = mlx.mlx_array_new();
-    const v = impl.gpu_table.alloc_uninit(null, shape.ptr, shape.len, @intFromEnum(dt), @ptrCast(&out));
+    const v = impl.gpu_table.alloc_uninit(null, shape.ptr, shape.len, @backingInt(dt), @ptrCast(&out));
     if (!v.isOk()) {
         _ = mlx.mlx_array_free(out);
         return error.AllocRefused;
@@ -36,7 +36,7 @@ fn uninit(shape: []const i32, dt: mlx.mlx_dtype) !mlx.mlx_array {
 
 fn alias(base: mlx.mlx_array, offset: u64, shape: []const i32, dt: mlx.mlx_dtype) !mlx.mlx_array {
     var out = mlx.mlx_array_new();
-    const v = impl.gpu_table.alias(null, .{ .ctx = base.ctx }, offset, shape.ptr, shape.len, @intFromEnum(dt), @ptrCast(&out));
+    const v = impl.gpu_table.alias(null, .{ .ctx = base.ctx }, offset, shape.ptr, shape.len, @backingInt(dt), @ptrCast(&out));
     if (!v.isOk()) {
         _ = mlx.mlx_array_free(out);
         return error.AliasRefused;
@@ -47,7 +47,7 @@ fn alias(base: mlx.mlx_array, offset: u64, shape: []const i32, dt: mlx.mlx_dtype
 fn refusedAlias(base: mlx.mlx_array, offset: u64, shape: []const i32) !void {
     var out = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(out);
-    const v = impl.gpu_table.alias(null, .{ .ctx = base.ctx }, offset, shape.ptr, shape.len, @intFromEnum(mlx.mlx_dtype.uint32), @ptrCast(&out));
+    const v = impl.gpu_table.alias(null, .{ .ctx = base.ctx }, offset, shape.ptr, shape.len, @backingInt(mlx.mlx_dtype.uint32), @ptrCast(&out));
     try testing.expectEqual(abi.Verdict.Code.failed, v.code);
 }
 

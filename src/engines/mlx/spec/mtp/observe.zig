@@ -11,7 +11,6 @@ const mtpLowAcceptStreak = @import("adaptive.zig").mtpLowAcceptStreak;
 const mtpProbePeriod = @import("planner.zig").mtpProbePeriod;
 const mtpRegimeObserve = @import("regime.zig").mtpRegimeObserve;
 
-
 /// Minimum kv separation before two anchors can identify B. Below it the
 /// difference is dominated by round-to-round noise, not by the KV read.
 /// Round-end bookkeeping shared by the full- and partial-accept paths:
@@ -127,6 +126,7 @@ test "specObserveRound: a warm-up's round teaches the model's round-cost table n
     var xfm: Transformer = undefined;
     xfm.round_cost = .{};
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.prompt_ids_owned = &.{};
     gen.generated_ids = .empty;

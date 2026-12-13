@@ -23,6 +23,7 @@ const strim = @import("stage_trim.zig");
 /// (`Stream.laCount`).
 const la_wide = @import("la_wide.zig");
 const log = @import("../../../util/log.zig");
+const host = @import("../../../host.zig");
 /// The route recorder (`expert.routes`) is a diagnostic: its hooks compile into profile builds (`sdk.plugin_profile`) and
 /// the tests only; a served build has no recorder branch on any route.
 pub const recording: bool = builtin.is_test;
@@ -53,7 +54,6 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
         }
         /// A routed id's span in the file: its records back to back (the speculative class reads it whole), the last one to
         /// its last segment's end (`extentOf`).
-
         pub fn spanOf(l: *const Layer) u64 {
             return (minisOf(l) - 1) * miniStride(l) + extentOf(l);
         }
@@ -212,13 +212,13 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             }
 
             pub fn row(self: *const HostSlotRows, c: Component, r: u32) []u8 {
-                const n = self.row_bytes[@intFromEnum(c)];
-                return self.banks[@intFromEnum(c)][r * n ..][0..n];
+                const n = self.row_bytes[@backingInt(c)];
+                return self.banks[@backingInt(c)][r * n ..][0..n];
             }
 
             pub fn rowDest(self: *const HostSlotRows, r: u32) [n_components]u64 {
                 var d: [n_components]u64 = undefined;
-                for (&d, 0..) |*a, c| a.* = @intFromPtr(self.row(@enumFromInt(c), r).ptr);
+                for (&d, 0..) |*a, c| a.* = @intFromPtr(self.row(@fromBackingInt(@intCast(c)), r).ptr);
                 return d;
             }
         };
@@ -258,7 +258,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 return b;
             }
 
-            /// `init`'s arrays without the zero fill: MLX-owned buffers (`dsv41_alloc_uninit`), evaluated as built, bound at once.
+            /// `init`'s arrays without the zero fill: MLX-owned buffers (`allocUninit`), evaluated as built, bound at once.
             fn initUnfilled(layer: *const Layer, rows: u32) !LayerSlotBank {
                 var b: LayerSlotBank = .{ .arrays = @splat(.{}), .base = @splat(0), .row_bytes = undefined, .rows = rows };
                 errdefer b.deinit();
@@ -267,7 +267,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     const ndim = try arrayShape(layer, c, rows, &shape);
                     const dtype: mlx.mlx_dtype = B.mlxDtype(seg.dtype);
                     b.arrays[c] = mlx.mlx_array_new();
-                    if (dsv41_alloc_uninit(&b.arrays[c], &shape, ndim, dtype) != 0) return error.MlxUnfilledAlloc;
+                    if (allocUninit(&b.arrays[c], &shape, ndim, dtype) != 0) return error.MlxUnfilledAlloc;
                     b.row_bytes[c] = rowBytes(layer, c);
                 }
                 try b.bind();
@@ -287,8 +287,8 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             }
 
             pub fn row(self: *const LayerSlotBank, c: Component, r: u32) []u8 {
-                const n = self.row_bytes[@intFromEnum(c)];
-                const p: [*]u8 = @ptrFromInt(self.base[@intFromEnum(c)] + r * n);
+                const n = self.row_bytes[@backingInt(c)];
+                const p: [*]u8 = @ptrFromInt(self.base[@backingInt(c)] + r * n);
                 return p[0..n];
             }
 
@@ -299,10 +299,18 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             }
         };
 
-        extern fn dsv41_alloc_uninit(out: *mlx.mlx_array, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int;
-        /// the host's no-copy alias (src/host_shims.zig over `HostGpu.alias`): `out` an
-        /// evaluated array of `dtype` over `base`'s bytes from `offset`, its own buffer, holding `base`.
-        extern fn dsv41_alloc_alias(out: *mlx.mlx_array, base: mlx.mlx_array, offset: u64, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int;
+        /// The process's `HostGpu.alloc_uninit`: `out` an evaluated array of `dtype` over one buffer from MLX's
+        /// allocator, its bytes unspecified until written. 0, or -1 refused (the reason is in the host's log).
+        fn allocUninit(out: *mlx.mlx_array, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int {
+            const g = (host.Host.process() catch return -1).gpu();
+            return if (g.alloc_uninit(g.ctx, @ptrCast(shape), ndim, @backingInt(dtype), @ptrCast(out)).isOk()) 0 else -1;
+        }
+        /// The process's `HostGpu.alias`: `out` an evaluated array of `dtype` over `base`'s bytes from `offset`, its
+        /// own buffer, holding `base`. 0, or -1 refused.
+        fn allocAlias(out: *mlx.mlx_array, base: mlx.mlx_array, offset: u64, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int {
+            const g = (host.Host.process() catch return -1).gpu();
+            return if (g.alias(g.ctx, .{ .ctx = base.ctx }, offset, @ptrCast(shape), ndim, @backingInt(dtype), @ptrCast(out)).isOk()) 0 else -1;
+        }
 
         /// MLX's allocated bytes (MLX slot memory only: the first read creates the Metal device).
         pub fn mlxActive() u64 {
@@ -428,8 +436,8 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             }
 
             pub fn row(self: *const Rows, c: Component, r: u32) []u8 {
-                const n = self.row_bytes[@intFromEnum(c)];
-                const p: [*]u8 = @ptrFromInt(self.base[@intFromEnum(c)] + r * n);
+                const n = self.row_bytes[@backingInt(c)];
+                const p: [*]u8 = @ptrFromInt(self.base[@backingInt(c)] + r * n);
                 return p[0..n];
             }
 
@@ -647,7 +655,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 // The buffer: [pages, page] bytes (each dimension under 2^31).
                 var base = mlx.mlx_array_new();
                 const shape = [2]c_int{ @intCast(bp.plan.bytes / page), @intCast(page) };
-                if (dsv41_alloc_uninit(&base, &shape, 2, .uint8) != 0) {
+                if (allocUninit(&base, &shape, 2, .uint8) != 0) {
                     _ = mlx.mlx_array_free(base);
                     return error.BankPoolAlloc;
                 }
@@ -688,7 +696,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             }
             fn aliasOf(base: mlx.mlx_array, offset: u64, shape: []const c_int, dtype: mlx.mlx_dtype) !mlx.mlx_array {
                 var out = mlx.mlx_array_new();
-                if (dsv41_alloc_alias(&out, base, offset, shape.ptr, shape.len, dtype) != 0) {
+                if (allocAlias(&out, base, offset, shape.ptr, shape.len, dtype) != 0) {
                     _ = mlx.mlx_array_free(out);
                     return error.BankPoolAlias;
                 }
@@ -745,7 +753,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                             try mlx.check(mlx.mlx_zeros(&b.arrays[c], &shape, ndim, dtype, stream));
                             lazy = true;
                         },
-                        .unfilled => if (dsv41_alloc_uninit(&b.arrays[c], &shape, ndim, dtype) != 0) return error.MlxUnfilledAlloc,
+                        .unfilled => if (allocUninit(&b.arrays[c], &shape, ndim, dtype) != 0) return error.MlxUnfilledAlloc,
                     }
                 }
                 if (lazy and !defer_eval) try evalArrays(&b.arrays);
@@ -1416,7 +1424,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 for (ids, r.plan.slotsOf()) |e, slot| {
                     const off = self.bank.recordOffset(r.layer, e);
                     for (l.segments, 0..) |seg, c| {
-                        const row = self.slotRow(r.layer, slot, @enumFromInt(c));
+                        const row = self.slotRow(r.layer, slot, @fromBackingInt(@intCast(c)));
                         try std.testing.expectEqual(rowBytes(l, c), row.len);
                         for (0..minisOf(l)) |mi| try std.testing.expectEqualSlices(u8, image[off + mi * miniStride(l) + seg.offset ..][0..seg.length], row[mi * seg.length ..][0..seg.length]);
                     }
@@ -1501,14 +1509,14 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     // A transient row of another geometry than the layer's rows (one scratch at the widest layer) is not
                     // copied.
                     const same = for (0..n_components) |c| {
-                        if (self.slotRow(layer, it.from, @enumFromInt(c)).len != ls.base.row_bytes[c]) break false;
+                        if (self.slotRow(layer, it.from, @fromBackingInt(@intCast(c))).len != ls.base.row_bytes[c]) break false;
                     } else true;
                     if (!same) break;
                     copies.ensureUnusedCapacity(self.allocator, n_components) catch break;
                     const to = p.admitSeed(it.e, pinned.items) orelse break;
                     for (0..n_components) |c| {
-                        const dst = self.slotRow(layer, to, @enumFromInt(c));
-                        copies.appendAssumeCapacity(.{ .dst = dst, .src = self.slotRow(layer, it.from, @enumFromInt(c)) });
+                        const dst = self.slotRow(layer, to, @fromBackingInt(@intCast(c)));
+                        copies.appendAssumeCapacity(.{ .dst = dst, .src = self.slotRow(layer, it.from, @fromBackingInt(@intCast(c))) });
                         bytes += dst.len;
                     }
                     // Not read before its copy lands: no later route of this call routes `it.e` again, and the call's end
@@ -2764,7 +2772,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     if (!h.*) continue;
                     for (ls.lens, 0..) |len, c| {
                         const nb: usize = @intCast(len * mn);
-                        copies[nc] = .{ .dst = self.slotRow(layer, l.slot, @enumFromInt(c))[0..nb], .src = self.slotRow(layer, cap + t, @enumFromInt(c))[0..nb] };
+                        copies[nc] = .{ .dst = self.slotRow(layer, l.slot, @fromBackingInt(@intCast(c)))[0..nb], .src = self.slotRow(layer, cap + t, @fromBackingInt(@intCast(c)))[0..nb] };
                         nc += 1;
                         total += nb;
                     }
@@ -3145,8 +3153,8 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     std.debug.assert(src.state == .ready and src.layer == layer and src.expert == l.expert);
                     // Capacity reserved at construction: every persistent row's components.
                     for (0..n_components) |c| {
-                        const dst = self.slotRow(layer, to, @enumFromInt(c));
-                        copies.appendAssumeCapacity(.{ .dst = dst, .src = self.slotRow(layer, l.slot, @enumFromInt(c)) });
+                        const dst = self.slotRow(layer, to, @fromBackingInt(@intCast(c)));
+                        copies.appendAssumeCapacity(.{ .dst = dst, .src = self.slotRow(layer, l.slot, @fromBackingInt(@intCast(c))) });
                         bytes += dst.len;
                     }
                     self.locate(layer, to).meta.* = .{ .state = .ready, .layer = @intCast(layer), .expert = l.expert };
@@ -3457,7 +3465,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     const slot = ls.policy.slotOf(e).?;
                     sum.* = self.recordDigest(layer, slot);
                     const mn = minisOf(&self.bank.layers[layer]);
-                    for (ls.lens, 0..) |len, c| @memset(self.slotRow(layer, slot, @enumFromInt(c))[0 .. len * mn], 0);
+                    for (ls.lens, 0..) |len, c| @memset(self.slotRow(layer, slot, @fromBackingInt(@intCast(c)))[0 .. len * mn], 0);
                     self.locate(layer, slot).meta.state = .empty;
                     ls.policy.invalidate(e);
                 }
@@ -3490,7 +3498,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             fn recordDigest(self: *Stream, layer: u32, slot: u32) [32]u8 {
                 var h = std.crypto.hash.sha2.Sha256.init(.{});
                 const mn = minisOf(&self.bank.layers[layer]);
-                for (self.layers[layer].lens, 0..) |len, c| h.update(self.slotRow(layer, slot, @enumFromInt(c))[0 .. len * mn]);
+                for (self.layers[layer].lens, 0..) |len, c| h.update(self.slotRow(layer, slot, @fromBackingInt(@intCast(c)))[0 .. len * mn]);
                 var d: [32]u8 = undefined;
                 h.final(&d);
                 return d;
@@ -3877,7 +3885,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             pub fn guSplit(self: *Stream, mode: u32) void {
                 self.pool.guSplit(mode);
             }
-            /// 
+            ///
             /// the read pool's demand-first order for the reads from here on (`expert_io.Pool.demandFirst`).
             pub fn demandFirst(self: *Stream, mode: u32) void {
                 self.pool.demandFirst(mode);
@@ -3890,19 +3898,16 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 s.read_wall_ns = @intCast(@max(self.pool.readGauge()[4], 0));
                 const p = self.pool;
                 const pairs = .{
-                    .{ "claimed", .claimed },           .{ "spec_bytes", .spec_bytes },   .{ "spec_issued", .submitted },
-                    .{ "spec_landed", .landed },        .{ "adopt_ranges", .adopt_ranges }, .{ "adopt_bytes", .adopt_bytes },
-                    .{ "pre_issued", .pre_issued },     .{ "pre_served", .pre_served },   .{ "pre_expired", .pre_expired },
-                    .{ "gates", .ev_gates },            .{ "gates_forced", .ev_wd_forced },
-                    .{ "spec_expired", .expired },      .{ "spec_abandoned", .abandoned }, .{ "spec_discarded", .discarded },
-                    .{ "spec_cancelled", .cancelled_by_demand }, .{ "direct_ranges", .direct_ranges },
-                    .{ "parts_direct", .parts_direct }, .{ "parts_direct_bytes", .parts_direct_bytes },
-                    .{ "parts_staged_bytes", .parts_staged_bytes },
-                    .{ "split_tickets", .split_tickets },       .{ "split_read", .split_read },
-                    .{ "split_adopted", .split_adopted },       .{ "split_pre", .split_pre },
-                    .{ "split_pre_issued", .split_pre_issued }, .{ "split_span_ns", .split_span_ns },
-                    .{ "split_overlap_ns", .split_overlap_ns },
-                    .{ "spec_claimed_inflight", .claimed_inflight }, .{ "spec_abandoned_bytes", .abandoned_bytes },
+                    .{ "claimed", .claimed },                       .{ "spec_bytes", .spec_bytes },             .{ "spec_issued", .submitted },
+                    .{ "spec_landed", .landed },                    .{ "adopt_ranges", .adopt_ranges },         .{ "adopt_bytes", .adopt_bytes },
+                    .{ "pre_issued", .pre_issued },                 .{ "pre_served", .pre_served },             .{ "pre_expired", .pre_expired },
+                    .{ "gates", .ev_gates },                        .{ "gates_forced", .ev_wd_forced },         .{ "spec_expired", .expired },
+                    .{ "spec_abandoned", .abandoned },              .{ "spec_discarded", .discarded },          .{ "spec_cancelled", .cancelled_by_demand },
+                    .{ "direct_ranges", .direct_ranges },           .{ "parts_direct", .parts_direct },         .{ "parts_direct_bytes", .parts_direct_bytes },
+                    .{ "parts_staged_bytes", .parts_staged_bytes }, .{ "split_tickets", .split_tickets },       .{ "split_read", .split_read },
+                    .{ "split_adopted", .split_adopted },           .{ "split_pre", .split_pre },               .{ "split_pre_issued", .split_pre_issued },
+                    .{ "split_span_ns", .split_span_ns },           .{ "split_overlap_ns", .split_overlap_ns }, .{ "spec_claimed_inflight", .claimed_inflight },
+                    .{ "spec_abandoned_bytes", .abandoned_bytes },
                 };
                 inline for (pairs) |pr| @field(s, pr[0]) = @intCast(@max(p.counter(pr[1]), 0));
                 return s;
@@ -3913,7 +3918,5 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 return self.locate(layer, slot).meta.pins;
             }
         };
-
-
     };
 }

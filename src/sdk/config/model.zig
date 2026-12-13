@@ -503,6 +503,13 @@ pub const ModelConfig = struct {
     /// The bytes this model's load bills as resident (`committedTextBytes`): what the static sizers price beside the
     /// ceiling, never a live reading. Stamped at load.
     resident_bill: u64 = 0,
+    /// The bytes this model's own weight load added to MLX's active memory — the delta the load measures from
+    /// `live_before` to post-transformer, never a process-wide read, so a second resident model cannot leak in.
+    /// Stamped once at load so the prefill pin is a reload-stable live fact instead of the static bill's worst case
+    /// (the #1651 regression). 0 = no reading yet (a test, a headless path, or the pre-weights pin); the sizers then
+    /// fall back to `resident_bill`. The window can bill init-live allocations that are not the pack's weights, so
+    /// the sizers clamp it at `resident_bill` — a measured resident only ever widens the pin, never narrows it.
+    measured_resident: u64 = 0,
     /// A hash of the model's whole `model-settings.json` entry (`applyModelSettings`): part of its load key.
     settings_key: u64 = 0,
 
@@ -519,6 +526,9 @@ pub const ModelConfig = struct {
     mtp_greedy_tail_override: ?bool = null,
     /// null = off (the route changes numerics).
     int8_prefill_override: ?bool = null,
+    qwen4_w8a8_override: ?model_settings.Qwen4Mode = null,
+    /// The load declined its plugin's accelerators, which did not fit (`"accel":false` in the load settings).
+    accel_declined: bool = false,
     /// LOSSY MXFP8 copy of a dense head; null = `--lm-head-mxfp8`, else the integrated-CUDA default.
     lm_head_mxfp8_override: ?bool = null,
     /// The model's `ane` setting: serve it on the Neural Engine; null follows `--ane`.
@@ -565,6 +575,11 @@ pub const ModelConfig = struct {
     /// share as `pinned_prefill_chunk` (which it then is); `cappedPrefillChunk` returns it uncapped and each prompt is
     /// cut as the model says (`passPrefillChunk`). 0 = the engine's ladder and its cap.
     pass_rows: u32 = 0,
+    /// R's boot terms (`engines/mlx/repro.inputsDigest`), hashed once a load for the per-request `[repro]` line.
+    repro_inputs: u64 = 0,
+    /// Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on verify widths (`rows > 1`),
+    /// declared by the serving plugin at load (`CacheHooks.kv_attn_auto_crossover`); null = host default.
+    kv_attn_auto_crossover: ?usize = null,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),
@@ -1316,6 +1331,16 @@ pub const ModelConfig = struct {
         return if (self.plugin) |b| b.parsed.caps else self.legacy.caps;
     }
 
+    /// The resident a sizer bills: the measured delta where it is lower, the static bill elsewhere — and the
+    /// static bill when no measurement exists. Both sizers (chunk pin, context limit) must bill the SAME
+    /// resident, or a widened chunk's reserve pairs with the static figure and the re-decided context
+    /// shrinks (#1694).
+    pub fn sizedResident(self: *const ModelConfig) u64 {
+        if (self.measured_resident == 0) return self.resident_bill;
+        if (self.resident_bill == 0) return self.measured_resident;
+        return @min(self.measured_resident, self.resident_bill);
+    }
+
     /// True when the full-attention layers are Multi-head Latent Attention
     /// (compressed KV latent + low-rank Q), not plain GQA projections.
     pub fn isMla(self: *const ModelConfig) bool {
@@ -1956,6 +1981,8 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     }
 
     if (binding) |b| config.loop_max_depth = b.parsed.loopMaxDepth();
+    // An outside plugin that asks for the legacy parse still runs its own towers, as every plugin with media hooks does.
+    if (binding) |b| if (b.outside) plugin_config.applyMedia(&config, b.table, &b.parsed);
     config.plugin = binding;
     return stamped(config, &per_model);
 }
@@ -4255,10 +4282,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             }
         }
     } else if (std.mem.eql(u8, model_type, "deepseek_v4")) {
-        // MLX-format DSV4 is not supported in this build. Users should load
-        // the GGUF checkpoint via the ds4 engine (`*.gguf` early-branch in
-        // main.zig / Swift app). Fall through to the unknown-arch error
-        // path so the failure message points at the right thing.
+        // MLX-format DSV4 is not served by this legacy table: refuse by name.
         return error.UnsupportedDsv4MlxFormat;
     } else if (std.mem.eql(u8, model_type, "bert")) {
         config.model_type = "bert";

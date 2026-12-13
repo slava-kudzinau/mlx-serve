@@ -44,7 +44,7 @@ pub fn failed(e: anyerror) Verdict {
 }
 
 pub fn modeOf(w: *const abi.Weight) QuantMode {
-    return switch (@as(Layout, @enumFromInt(w.layout))) {
+    return switch (@as(Layout, @fromBackingInt(@intCast(w.layout)))) {
         .nvfp4 => .nvfp4,
         .mxfp4 => .mxfp4,
         .mxfp8 => .mxfp8,
@@ -104,7 +104,7 @@ pub fn loadInto(ctx: *const abi.LoadCtx, base: []const u8, in_dim: u32, out: *ab
     if (sc.ctx == null and fp8_block128.isBlockScaled(w, grid)) {
         out.w = wrap(try share(w));
         out.scales = wrap(try share(grid));
-        out.layout = @intFromEnum(Layout.fp8_block128);
+        out.layout = @backingInt(Layout.fp8_block128);
         out.bits = 8;
         out.group_size = fp8_block128.block_cols;
         out.block = fp8_block128.block_rows;
@@ -112,21 +112,21 @@ pub fn loadInto(ctx: *const abi.LoadCtx, base: []const u8, in_dim: u32, out: *ab
     }
     if (sc.ctx == null) {
         out.w = wrap(try transposeBf16Weight(w, stream(ctx.stream)));
-        out.layout = @intFromEnum(Layout.dense);
+        out.layout = @backingInt(Layout.dense);
         return;
     }
     out.w = wrap(try share(w));
     out.scales = wrap(try share(sc));
     out.biases = wrap(try share(bi));
     if (fp8_rows.isRowScaledFp8(w, sc)) {
-        out.layout = @intFromEnum(Layout.fp8_rows);
+        out.layout = @backingInt(Layout.fp8_rows);
         out.bits = 8;
         return;
     }
     const qp = params.computeQuantParams(st.model, w, sc, if (in_dim > 0) in_dim else null);
     out.bits = @intCast(qp.bits);
     out.group_size = qp.group_size;
-    out.layout = @intFromEnum(switch (qp.mode) {
+    out.layout = @backingInt(switch (qp.mode) {
         .affine => Layout.affine,
         .nvfp4 => Layout.nvfp4,
         .mxfp4 => Layout.mxfp4,
@@ -154,7 +154,7 @@ pub fn matmul(w: *const abi.Weight, x: abi.Array, s: abi.Stream, out: *abi.Array
 }
 
 pub fn moe(bank: *const abi.Weight, x: abi.Array, lhs: abi.Array, rhs: abi.Array, sorted: bool, s: abi.Stream, out: *abi.Array) callconv(.c) Verdict {
-    if (bank.layout == @intFromEnum(Layout.fp8_rows) or bank.layout == @intFromEnum(Layout.fp8_block128)) return Verdict.refuse(.unsupported, "fp8: e4m3 expert banks");
+    if (bank.layout == @backingInt(Layout.fp8_rows) or bank.layout == @backingInt(Layout.fp8_block128)) return Verdict.refuse(.unsupported, "fp8: e4m3 expert banks");
     var res = mlx.mlx_array_new();
     gatherExpertMm(&res, arr(x), arr(bank.w), arr(bank.scales), arr(bank.biases), arr(lhs), arr(rhs), bank.bits, bank.group_size, modeOf(bank), sorted, stream(s)) catch |e| {
         _ = mlx.mlx_array_free(res);
@@ -255,7 +255,7 @@ fn expectParity(t: *const abi.QuantTable, r: *const resident.Resident, block_jso
         if (!v.isOk()) std.debug.print("{s}: {s}\n", .{ c.base, v.why.slice() });
         try testing.expect(v.isOk());
         defer t.release(&w);
-        try testing.expectEqual(@intFromEnum(c.layout), w.layout);
+        try testing.expectEqual(@backingInt(c.layout), w.layout);
         if (c.bits != 0) try testing.expectEqual(c.bits, w.bits);
         if (c.group_size != 0) try testing.expectEqual(c.group_size, w.group_size);
         const direct = tensor(&ctx, c.base, "weight");
@@ -383,7 +383,9 @@ test "quant nvfp4: ModelOpt's weight_scale_2 reaches MLX as amax / (448 * 6)" {
     defer tmp.cleanup();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    try modelopt_pack.writeMiniPack(a, testing.io, tmp.dir, .{ .layers = 1, .experts = 1 });
+    // No expert layers: building banks reads the machine's memory pressure, and an 8 GB Mac
+    // under a test run pages, so the load would stop by name before this linear is checked.
+    try modelopt_pack.writeMiniPack(a, testing.io, tmp.dir, .{ .layers = 0, .experts = 0 });
 
     const w = try randW(prng.random(), &.{ N, K }, s);
     defer _ = mlx.mlx_array_free(w);
@@ -398,7 +400,10 @@ test "quant nvfp4: ModelOpt's weight_scale_2 reaches MLX as amax / (448 * 6)" {
     try weights.put(base ++ ".weight", bytes);
     try weights.put(base ++ ".weight_scale", try share(q.sc));
     try weights.put(base ++ ".weight_scale_2", mlx.mlx_array_new_data(&s2, &[_]c_int{1}, 1, .float32));
-    try modelopt_pack.adapt(&weights, dir, null, false, null, null);
+    modelopt_pack.adapt(&weights, dir, null, false, null, null) catch |err| {
+        weights.deinit();
+        return err;
+    };
     var r = resident.Resident.adopt(weights);
     defer r.deinit();
 

@@ -2,9 +2,14 @@
 //! kernel, then the mix, or on NAX the up projection with the mix in its epilogue (`upMix`).
 const std = @import("std");
 const env = @import("../../../env.zig");
-const kernelSource = @import("../../../mlx/kernels.zig").source;
+const kernel_text = @import("../../../mlx/kernels.zig");
+const kernelSource = kernel_text.source;
+/// The norm runs a thread per 4 hidden values, 1024 a group at hidden 4096: it takes the 1024-thread bound.
+pub const norm_source = kernelSource("kernels/hc/hc_prefill_norm.metal") ++ kernel_text.tg1024_tail;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
+const MAX_BATCH_ROWS = @import("../../bases/run.zig").MAX_BATCH_ROWS;
 
 var kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var upmix_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -14,13 +19,12 @@ var upmix_announced = false;
 // Include the final remainder that the chunker may merge into an 8192-token chunk.
 pub const max_seq: c_int = 8192 + @as(c_int, @intCast(@import("../../bases/run.zig").TAIL_MERGE_MAX)) - 1;
 
-
-
 pub fn eligible(batch: c_int, seq: c_int, hc: u32, hidden: u32, inject: mlx.mlx_array, dtype: mlx.mlx_dtype) bool {
     return inject.ctx != null and dtype == .bfloat16 and mlx.mlx_array_dtype(inject) == .bfloat16 and geometry(batch, seq) and hc >= 1 and hc <= 8 and hidden >= 128 and hidden <= 4096 and hidden % 128 == 0;
 }
 
 fn geometry(batch: c_int, seq: c_int) bool {
+    if (seq == 1) return naxAvailable() and batch >= 8 and batch <= MAX_BATCH_ROWS;
     return batch >= 1 and batch <= 2 and seq > 16 and seq <= @divTrunc(max_seq, batch);
 }
 
@@ -47,7 +51,7 @@ fn getKernel(which: usize) !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(ins);
     const outs = if (which == 0) mlx.mlx_vector_string_new_data(&no, no.len) else mlx.mlx_vector_string_new_data(&mo, mo.len);
     defer _ = mlx.mlx_vector_string_free(outs);
-    const k = mlx.mlx_fast_metal_kernel_new(if (which == 0) "msv_hc_prefill_norm" else "msv_hc_prefill_mix", ins, outs, if (which == 0) kernelSource("kernels/hc/hc_prefill_norm.metal") else kernelSource("kernels/hc/hc_prefill_mix.metal"), "", true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(if (which == 0) "msv_hc_prefill_norm" else "msv_hc_prefill_mix", ins, outs, if (which == 0) norm_source else kernelSource("kernels/hc/hc_prefill_mix.metal"), if (which == 0) kernel_text.tg1024_header else "", true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
     kernels[which] = k;
     return k;

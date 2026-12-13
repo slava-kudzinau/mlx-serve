@@ -143,7 +143,6 @@ pub const LoopCd = struct {
             .adaptive => 0.5,
         };
     }
-
 };
 
 pub const Config = struct {
@@ -374,9 +373,9 @@ fn readDflash2File(dir: *const abi.PackDir, hidden: u32, visits_n: u32) ?Dflash2
 fn readVision(o: std.json.ObjectMap) ?Vision {
     var v: Vision = .{};
     inline for (.{
-        .{ "hidden_size", &v.hidden },            .{ "num_hidden_layers", &v.layers },   .{ "num_attention_heads", &v.heads },
-        .{ "num_channels", &v.channels },         .{ "native_patch_size", &v.patch },    .{ "adapter_merge_size", &v.merge },
-        .{ "posemb_grid_size", &v.grid },         .{ "projection_hidden_dim", &v.proj_hidden },
+        .{ "hidden_size", &v.hidden },    .{ "num_hidden_layers", &v.layers },          .{ "num_attention_heads", &v.heads },
+        .{ "num_channels", &v.channels }, .{ "native_patch_size", &v.patch },           .{ "adapter_merge_size", &v.merge },
+        .{ "posemb_grid_size", &v.grid }, .{ "projection_hidden_dim", &v.proj_hidden },
     }) |f| if (field(o, f[0])) |x| {
         f[1].* = int(x) orelse return null;
     };
@@ -461,19 +460,19 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     // Undefined, not defaulted: a field a parse leaves out (`draft`, `dflash2`) is reset below with the others.
     var c: Config = undefined;
     inline for (.{
-        .{ "vocab_size", &c.vocab_size },                         .{ "unpadded_vocab_size", &c.unpadded_vocab_size },
-        .{ "hidden_size", &c.hidden_size },                       .{ "num_hidden_layers", &c.num_hidden_layers },
-        .{ "num_attention_heads", &c.num_attention_heads },       .{ "num_key_value_heads", &c.num_key_value_heads },
-        .{ "head_dim", &c.head_dim },                             .{ "d_rel", &c.d_rel },
-        .{ "rel_extent", &c.rel_extent },                         .{ "sliding_window_size", &c.sliding_window },
-        .{ "sconv_kernel_size", &c.sconv_kernel },                .{ "log_scaling_n_floor", &c.log_n_floor },
-        .{ "n_layers_per_attn_res_block", &c.block_every },       .{ "n_routed_experts", &c.num_experts },
-        .{ "num_experts_per_tok", &c.top_k },                     .{ "intermediate_size", &c.moe_intermediate_size },
+        .{ "vocab_size", &c.vocab_size },                   .{ "unpadded_vocab_size", &c.unpadded_vocab_size },
+        .{ "hidden_size", &c.hidden_size },                 .{ "num_hidden_layers", &c.num_hidden_layers },
+        .{ "num_attention_heads", &c.num_attention_heads }, .{ "num_key_value_heads", &c.num_key_value_heads },
+        .{ "head_dim", &c.head_dim },                       .{ "d_rel", &c.d_rel },
+        .{ "rel_extent", &c.rel_extent },                   .{ "sliding_window_size", &c.sliding_window },
+        .{ "sconv_kernel_size", &c.sconv_kernel },          .{ "log_scaling_n_floor", &c.log_n_floor },
+        .{ "n_layers_per_attn_res_block", &c.block_every }, .{ "n_routed_experts", &c.num_experts },
+        .{ "num_experts_per_tok", &c.top_k },               .{ "intermediate_size", &c.moe_intermediate_size },
     }) |f| f[1].* = int(field(cfg, f[0])) orelse return unsupported(f[0]);
     inline for (.{
-        .{ "log_scaling_alpha", &c.log_alpha },       .{ "qk_l2_clip_threshold", &c.qk_clip },
-        .{ "rel_l2_clip_threshold", &c.rel_clip },    .{ "mlp_gate_softcap", &c.gate_softcap },
-        .{ "mlp_up_softcap", &c.up_softcap },         .{ "route_scale", &c.route_scale },
+        .{ "log_scaling_alpha", &c.log_alpha },           .{ "qk_l2_clip_threshold", &c.qk_clip },
+        .{ "rel_l2_clip_threshold", &c.rel_clip },        .{ "mlp_gate_softcap", &c.gate_softcap },
+        .{ "mlp_up_softcap", &c.up_softcap },             .{ "route_scale", &c.route_scale },
         .{ "final_logit_softcapping", &c.logit_softcap },
     }) |f| f[1].* = @floatCast(float(field(cfg, f[0])) orelse return unsupported(f[0]));
     c.rms_norm_eps = if (field(cfg, "rms_norm_eps")) |v| @floatCast(float(v) orelse return unsupported("rms_norm_eps")) else 1e-6;
@@ -633,8 +632,8 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
     return n;
 }
 
-/// The bytes per token a slot's drafter keeps beside the KV (`Bill.state_per_token`): its full layers' context, billed
-/// wherever the head ships and the kernels are on, Apple9+ (`draftsOn`) or not.
+/// The bytes per token a slot's drafter keeps beside the KV (`Bill.state_per_token`): its full layers' context, for a
+/// head that ships with the kernels on. `bill` takes it only where the drafter loads (`draftsOn`).
 pub fn draftStatePerToken(p: *const abi.Parsed) u64 {
     const d = of(p).draft orelse return 0;
     return if (of(p).dflash2 == null and p.spec.native_stages > 0 and fusedOn()) d.fullBytesPerToken() else 0;
@@ -941,10 +940,10 @@ test "inkling2 config: the loopcd setting, its defaults and what it refuses" {
         .{ .json = "{\"loopcd\":{\"mode\":\"adaptive\",\"omega\":0.75,\"ref_pass\":2}}", .want = .{ .mode = .adaptive, .omega = 0.75, .ref_pass = 2 } },
     }) |k| try testing.expectEqual(k.want, (try readSettingsLoopCd(ar, k.json)).?);
     for ([_][]const u8{
-        "{\"loopcd\":\"bogus\"}",                  "{\"loopcd\":\"mode=logits\"}",            "{\"loopcd\":3}",
-        "{\"loopcd\":{\"mode\":\"nope\"}}",        "{\"loopcd\":{\"mode\":\"logits\",\"omega\":-0.1}}", "{\"loopcd\":{\"ref_pass\":0}}",
-        "{\"loopcd\":{\"mode\":\"logits\",\"passes\":2}}", "{\"loopcd\":{\"foo\":1}}",
-        "{\"loopcd\":{\"omega\":0.4}}",            "{\"loopcd\":{\"mode\":\"off\",\"ref_pass\":2}}",
+        "{\"loopcd\":\"bogus\"}",                          "{\"loopcd\":\"mode=logits\"}",                      "{\"loopcd\":3}",
+        "{\"loopcd\":{\"mode\":\"nope\"}}",                "{\"loopcd\":{\"mode\":\"logits\",\"omega\":-0.1}}", "{\"loopcd\":{\"ref_pass\":0}}",
+        "{\"loopcd\":{\"mode\":\"logits\",\"passes\":2}}", "{\"loopcd\":{\"foo\":1}}",                          "{\"loopcd\":{\"omega\":0.4}}",
+        "{\"loopcd\":{\"mode\":\"off\",\"ref_pass\":2}}",
     }) |bad| try testing.expectError(error.InvalidLoopCd, readSettingsLoopCd(ar, bad));
 }
 

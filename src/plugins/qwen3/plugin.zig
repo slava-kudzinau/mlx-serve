@@ -400,12 +400,13 @@ fn fixtureOf(a: std.mem.Allocator, experts: u64) !sdk.fixture.Fixture {
             \\{"model_type":"qwen3","hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":2,
             \\ "num_key_value_heads":1,"head_dim":32,"vocab_size":64,"rms_norm_eps":1e-6,"rope_theta":1000000.0,
             \\ "max_position_embeddings":4096,"hidden_act":"silu","eos_token_id":2}
-        else try std.fmt.allocPrint(a,
-            \\{{"model_type":"qwen3_moe","hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":2,
-            \\ "num_key_value_heads":1,"head_dim":32,"vocab_size":64,"rms_norm_eps":1e-6,"rope_theta":1000000.0,
-            \\ "max_position_embeddings":4096,"hidden_act":"silu","eos_token_id":2,"num_experts":{d},"num_experts_per_tok":2,
-            \\ "moe_intermediate_size":64,"decoder_sparse_step":1,"mlp_only_layers":[],"norm_topk_prob":true}}
-        , .{experts}) },
+        else
+            try std.fmt.allocPrint(a,
+                \\{{"model_type":"qwen3_moe","hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":2,
+                \\ "num_key_value_heads":1,"head_dim":32,"vocab_size":64,"rms_norm_eps":1e-6,"rope_theta":1000000.0,
+                \\ "max_position_embeddings":4096,"hidden_act":"silu","eos_token_id":2,"num_experts":{d},"num_experts_per_tok":2,
+                \\ "moe_intermediate_size":64,"decoder_sparse_step":1,"mlp_only_layers":[],"norm_topk_prob":true}}
+            , .{experts}) },
         .{ .name = "model.safetensors", .bytes = try sdk.fixture.safetensors(a, tensors.items) },
     }) };
 }
@@ -419,5 +420,5 @@ test {
 test "qwen3 plugin: a qwen3_moe pack streams its experts with the logits of the same experts in memory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try @import("../../sdk/testing/conformance.zig").expectStreamedExperts(std.testing.io, arena.allocator(), plugin.name, &table, try fixtureOf(arena.allocator(), 4));
+    try @import("../../sdk/testing/conformance.zig").expectStreamedExperts(std.testing.io, arena.allocator(), plugin.name, &table, try fixtureOf(arena.allocator(), 4), null);
 }

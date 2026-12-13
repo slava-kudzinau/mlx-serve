@@ -14,7 +14,7 @@ pub const kernels = gguf.kernels;
 
 /// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
 const ClaimState = struct {
-    /// Opt-in (`--mlx-gguf`); `--engine ds4|llama` keeps it off.
+    /// Opt-in (`--mlx-gguf`); `--engine llama` keeps it off.
     enabled: bool = false,
     /// Test hook: off, every tensor keeps its ggml blocks and every A_log the file's dtype, the weights the GGUF-file
     /// proofs' tapes were recorded over (`plugins/lfm2/proof.zig` `openGguf`).
@@ -136,8 +136,7 @@ fn visionTower(io: std.Io, allocator: std.mem.Allocator, f: *const gguf.gguf.Fil
         return null;
     };
     defer v.deinit();
-    if (gguf.gguf_arch.deepseek41.Vision.read(&v, trunk.deepseek41, f.getString("general.source.revision"))) |_| return tower else |e|
-        log.info("[gguf] mlx engine: {s} is not this set's vision tower ({s})\n", .{ std.fs.path.basename(tower), @errorName(e) });
+    if (gguf.gguf_arch.deepseek41.Vision.read(&v, trunk.deepseek41, f.getString("general.source.revision"))) |_| return tower else |e| log.info("[gguf] mlx engine: {s} is not this set's vision tower ({s})\n", .{ std.fs.path.basename(tower), @errorName(e) });
     allocator.free(tower);
     return null;
 }

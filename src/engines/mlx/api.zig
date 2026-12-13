@@ -35,6 +35,7 @@ pub const table: host.Api = .{
     .release_status = scheduler.releaseStatus,
     .load_error_name = scheduler.loadErrorName,
     .unload = unload,
+    .unload_if_idle = unloadIfIdle,
     .free_model_state = model_state.freeMlx,
     .unload_resident = model_state.unloadResident,
     .holds_pair = distributed.holds,
@@ -95,7 +96,7 @@ fn clusterProbe(io: std.Io, args: []const []const u8) ?[]const u8 {
 }
 
 fn clusterConnect(io: std.Io, gpa: std.mem.Allocator, coordinator: []const u8, device: []const u8, mode: u8, model: []const u8, split: ?u32, size: u32, join_timeout_s: ?u32) ?[]const u8 {
-    distributed.connect(local(io), gpa, .{ .rank = 0, .size = size, .coordinator = coordinator, .device = device }, @enumFromInt(mode), model, split, join_timeout_s) catch |e| return @errorName(e);
+    distributed.connect(local(io), gpa, .{ .rank = 0, .size = size, .coordinator = coordinator, .device = device }, @fromBackingInt(@intCast(mode)), model, split, join_timeout_s) catch |e| return @errorName(e);
     return null;
 }
 
@@ -128,6 +129,11 @@ fn ensureLoaded(sch: *Scheduler, id: []const u8, out: *?*LoadedModel) ?[]const u
 
 fn unload(sch: *Scheduler, id: []const u8, window_ms: ?i64) ?[]const u8 {
     scheduler.unloadModelIfIdle(sch, id, window_ms) catch |e| return @errorName(e);
+    return null;
+}
+
+fn unloadIfIdle(sch: *Scheduler, id: []const u8) ?[]const u8 {
+    scheduler.unloadModelOnlyIfIdle(sch, id) catch |e| return @errorName(e);
     return null;
 }
 
@@ -207,7 +213,9 @@ fn supportsVideo(lm: *const LoadedModel) bool {
 }
 
 fn facts(lm: *const LoadedModel, out: *host.Facts) void {
+    const trunk = if (lm.transformer) |xfm| xfm.qwen4Trunk() else null;
     out.* = .{
+        .qwen4_w8a8 = if (trunk) |t| t.w8a8.mode else null,
         .has_mtp = lm.mtp != null,
         .has_transformer = lm.transformer != null,
         .module_owned = if (lm.transformer) |t| t.ownsModuleDecodeState() else false,

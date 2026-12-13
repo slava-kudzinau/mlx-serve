@@ -486,8 +486,6 @@ pub const Options = struct {
 /// The store's state for GET /v1/recall and the startup line.
 pub const Stats = host.RecallStats;
 
-
-
 /// The POSIX record store: flock, append-mode open, 0700 files. Never
 /// analyzed on Windows — `Store` below is the stub there.
 const PosixStore = struct {
@@ -775,12 +773,12 @@ const PosixStore = struct {
     }
 
     fn addPromptLocked(s: *PosixStore, prompt: []const u32, resumed: u32) void {
-        s.add(prompt[@min(prompt.len, resumed) -| overlap ..]);
+        s.add(prompt[@min(prompt.len, resumed) -| overlap..]);
     }
 
     fn addReplyLocked(s: *PosixStore, prompt: []const u32, reply: []const u32) void {
         if (reply.len == 0) return;
-        const seg = std.mem.concat(gpa, u32, &.{ prompt[prompt.len -| overlap ..], reply }) catch return;
+        const seg = std.mem.concat(gpa, u32, &.{ prompt[prompt.len -| overlap..], reply }) catch return;
         defer gpa.free(seg);
         s.add(seg);
     }
@@ -816,7 +814,7 @@ const PosixStore = struct {
     /// The ids `seg[from..to]` with their overlaps, added and written behind the free-disk floor.
     fn put(s: *PosixStore, seg: []const u32, from: usize, to: usize) void {
         if (to <= from) return;
-        const piece = seg[from -| overlap .. @min(seg.len, to + overlap)];
+        const piece = seg[from -| overlap..@min(seg.len, to + overlap)];
         const r = &s.record;
         if (piece.len < key_len or !r.room(piece.len)) return;
         for (piece) |t| if (t >= s.identity.vocab) return; // a load stops at such an id: it never goes in
@@ -904,7 +902,7 @@ const PosixStore = struct {
             var buf: [1100]u8 = undefined;
             const path = s.chunkPath(&buf, seq) catch continue;
             const rc = std.c.unlink(path);
-            if (rc != 0 and std.c._errno().* != @intFromEnum(std.c.E.NOENT) and s.problem.len == 0) {
+            if (rc != 0 and std.c._errno().* != @backingInt(std.c.E.NOENT) and s.problem.len == 0) {
                 s.note("{s} could not be removed", .{path});
             }
         }
@@ -953,7 +951,6 @@ const PosixStore = struct {
         return out;
     }
 };
-
 
 /// The Windows stub: `PosixStore` on that target. None of the POSIX methods
 /// exist here, so nothing the surface functions reference can pull the fd
@@ -1027,12 +1024,12 @@ fn makePath(dir: [:0]const u8) !void {
         buf[i] = '/';
     };
     const rc = std.c.mkdir(dir, 0o700);
-    if (rc != 0 and std.c._errno().* != @intFromEnum(std.c.E.EXIST)) return error.RecallDir;
+    if (rc != 0 and std.c._errno().* != @backingInt(std.c.E.EXIST)) return error.RecallDir;
 }
 
 fn readSmall(a: Allocator, path: [:0]const u8) ![]u8 {
     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
-    if (fd < 0) return if (std.c._errno().* == @intFromEnum(std.c.E.NOENT)) error.FileNotFound else error.RecallRead;
+    if (fd < 0) return if (std.c._errno().* == @backingInt(std.c.E.NOENT)) error.FileNotFound else error.RecallRead;
     defer _ = std.c.close(fd);
     const size = std.c.lseek(fd, 0, std.c.SEEK.END);
     if (size < 0 or size > 4096) return error.RecallRead;
@@ -1065,7 +1062,7 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
         const n = std.c.write(fd, bytes.ptr + done, bytes.len - done);
         if (n <= 0) {
             const e = std.c._errno().*;
-            if (e == @intFromEnum(std.c.E.INTR) or e == @intFromEnum(std.c.E.AGAIN)) continue;
+            if (e == @backingInt(std.c.E.INTR) or e == @backingInt(std.c.E.AGAIN)) continue;
             return error.RecallWrite;
         }
         done += @intCast(n);
@@ -1082,37 +1079,13 @@ fn readAt(fd: c_int, dest: []u8, at: u64) bool {
     return true;
 }
 
+const StatfsBuf = @import("../../../sdk/util/statfs.zig").Statfs;
+const statfs = @import("../../../sdk/util/statfs.zig").statfs;
+
 /// The volume over `path` holds at least `want` bytes free, or Recall's writes pause.
 /// Plain `statfs` f_bavail — conservative on purpose: the purgeable-aware probe
 /// lives in the engine unit (`engines/mlx/cache/ssd/disk_tier.zig`), and the sdk
 /// must not reach into it. Pausing early only leaves a shorter record.
-/// macOS `struct statfs`, leading fields only; the rest is slack. Mirrors the
-/// engine unit's probe (`engines/mlx/cache/ssd/disk_tier.zig`) without reaching
-/// into it — the sdk must not import engine code.
-const StatfsBuf = if (builtin.os.tag.isDarwin())
-    extern struct {
-        f_bsize: u32,
-        f_iosize: i32,
-        f_blocks: u64,
-        f_bfree: u64,
-        f_bavail: u64,
-        f_files: u64,
-        f_ffree: u64,
-        tail: [4096]u8,
-    }
-else
-    extern struct {
-        f_type: i64,
-        f_bsize: i64,
-        f_blocks: u64,
-        f_bfree: u64,
-        f_bavail: u64,
-        f_files: u64,
-        f_ffree: u64,
-        tail: [512]u8,
-    };
-extern "c" fn statfs(path: [*:0]const u8, buf: *StatfsBuf) c_int;
-
 fn diskHasRoom(path: []const u8, want: u64) bool {
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     if (path.len >= buf.len) return false;
@@ -1675,8 +1648,6 @@ fn tryNameFromIdentity(a: Allocator, io: std.Io, base: []const u8, name: []const
     }
     return a.dupe(u8, name) catch name;
 }
-
-
 
 // ── the host's table surface ─────��──────────────────────────────────────
 // The flags ride `configure` (mlx_engine.Flags); these serve the endpoint
