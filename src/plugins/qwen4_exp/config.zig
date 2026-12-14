@@ -1008,6 +1008,8 @@ pub fn facts(c: *Config) abi.Parsed {
         .images = c.qwen_vision,
         .video = c.qwen_vision,
         .loop_adapter = true,
+        // The launch's GLP vector steers every pass that runs the decoder layers (`glp.zig`).
+        .glp = true,
     };
     const s = &p.shell;
     s.* = .{

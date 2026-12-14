@@ -16,8 +16,6 @@ const tokenizer_mod = @import("sdk/tokenizer/tokenizer.zig");
 comptime {
     // The plugins' host surface: plugin_host.zig's list, every name re-exported here.
     @import("plugin_host_check.zig").reexports(@This());
-    // One compile unit: the engine's table is exported from here (under `-Dunits`, from `src/engine_unit.zig`).
-    if (!build_options.units) _ = @import("engines/mlx/api.zig");
 }
 const model_discovery = @import("host/registry/discovery.zig");
 const gguf_meta = @import("sdk/quant/gguf/engine_pick.zig");
@@ -29,7 +27,6 @@ const server_mod = @import("host/http/server.zig");
 const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 const ablation_api = @import("host/api/ablation.zig");
 const launchSsmCheckpointStride = @import("engines/mlx/admission/hot_cache_plan.zig").launchSsmCheckpointStride;
-const scheduler_mod = @import("engines/mlx/scheduler.zig");
 const ane_lm = @import("engines/ane/lm.zig");
 const status = @import("host/status.zig");
 const model_settings_mod = @import("host/registry/model_settings.zig");
@@ -44,6 +41,7 @@ const cli_mod = @import("host/cli/cli.zig");
 const keyfile = @import("host/keyfile.zig");
 const lora_stack = @import("sdk/weights/lora.zig");
 const loop_launch = @import("sdk/weights/loop_launch.zig");
+const glp_stack = @import("sdk/weights/glp.zig");
 
 // codesign names an executable after its embedded Info.plist; without one it makes up a new name for
 // every build, and the Neural Engine keeps compiled programs per signing name: each app update
@@ -171,6 +169,10 @@ fn printUsage(io: std.Io) void {
         \\                      (loop_adapter_mlx.json), or "off" to disable
         \\                      auto-detection of <model>/loop/
         \\  --loop-depth <T>    Override recurrent loop depth (1..8)
+        \\  --glp <file>        Steer the model with a GLP control vector (a GGUF of
+        \\                      per-layer directions, project mode, applied at each
+        \\                      layer's output); needs --model
+        \\  --glp-alpha <x>     Override the vector's glp.alpha_default (needs --glp)
         \\  --serve             Start HTTP server mode (the default unless --prompt)
         \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —
         \\                      open to the local network; a future version will
@@ -804,6 +806,9 @@ pub fn main(init: std.process.Init) !void {
     var loop_path_arg: ?[]const u8 = null;
     var loop_off = false;
     var loop_depth_arg: ?u32 = null;
+    // The launch's GLP control vector (`--glp`), steering the model the launch resolves; read by that model's load.
+    var glp_path: ?[]const u8 = null;
+    var glp_alpha: ?f32 = null;
     var model_explicit = false;
     // Additional `--model-dir` folders, scanned after the first. Fixed-size:
     // a handful of library folders is the shape this serves, and a bound the
@@ -961,6 +966,19 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--loop-depth: expected integer in 1..8, got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
+        } else if (std.mem.eql(u8, args[i], "--glp") and i + 1 < args.len) {
+            i += 1;
+            glp_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--glp-alpha") and i + 1 < args.len) {
+            i += 1;
+            glp_alpha = std.fmt.parseFloat(f32, args[i]) catch {
+                log.err("--glp-alpha takes a number, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            if (!std.math.isFinite(glp_alpha.?)) {
+                log.err("--glp-alpha takes a finite number, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            }
         } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
             i += 1;
             port = try std.fmt.parseInt(u16, args[i], 10);
@@ -1512,7 +1530,7 @@ pub fn main(init: std.process.Init) !void {
     // server config in reach); the env stays the benching override.
     ane_mod.aneState().media_offload = ane_media;
 
-    engine_flags.prefill_decode_share = scheduler_mod.resolveDecodeShare(decode_share_flag) catch {
+    engine_flags.prefill_decode_share = mlx_engine.resolveDecodeShare(decode_share_flag) catch {
         log.err("--prefill-decode-share: expected a number >= 0 (above 0.9 clamps to 0.9), got '{s}'\n", .{decode_share_flag.?});
         std.process.exit(1);
     };
@@ -1604,6 +1622,26 @@ pub fn main(init: std.process.Init) !void {
             .off = loop_off,
             .depth = loop_depth_arg,
         });
+    }
+    // A GLP vector steers one model: the launch keys on the resolved `--model` dir too, read by that model's load.
+    if (glp_alpha != null and glp_path == null) {
+        log.err("--glp-alpha needs --glp <file>\n", .{});
+        std.process.exit(1);
+    }
+    if (glp_path) |path| {
+        if (!model_explicit and run_model_dir == null) {
+            log.err("--glp needs --model <dir> to steer\n", .{});
+            std.process.exit(1);
+        }
+        var why: [512]u8 = undefined;
+        const v = allocator.create(glp_stack.Vector) catch std.process.exit(1);
+        v.* = glp_stack.read(allocator, io, path, &why) catch {
+            log.err("[glp] {s} refused: {s}\n", .{ path, std.mem.sliceTo(&why, 0) });
+            std.process.exit(1);
+        };
+        const alpha = glp_alpha orelse v.alpha_default;
+        glp_stack.setLaunch(model_dir, .{ .vector = v, .alpha = alpha });
+        log.info("[glp] {s}: {d} layers {d}..{d}, width {d}, alpha {d}\n", .{ v.name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], v.width, alpha });
     }
     if (use_default_models_root) serve_mode = true;
     // Offline mode is one --prompt; without one, serving is the default (--serve stays accepted).
@@ -1949,7 +1987,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var settings = model_settings_mod.overrideFor(allocator, io, model_dir);
         defer settings.deinit(allocator);
-        scheduler_mod.applyModelSettings(config, chat_config, &settings, enable_mtp);
+        @import("host/registry/model_settings_apply.zig").applyModelSettings(config, chat_config, &settings, enable_mtp);
     }
     config.applyTokenizer(tok, chat_config.eos_token);
     if (config.radio_vision) chat_config.video_placeholder = "<img>";

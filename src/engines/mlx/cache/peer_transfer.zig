@@ -16,6 +16,7 @@ const peer_kv = @import("peer_kv.zig");
 const lane_qmm = @import("../../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../../sdk/weights/lora.zig");
 const loop_launch = @import("../../../sdk/weights/loop_launch.zig");
+const glp = @import("../../../sdk/weights/glp.zig");
 const prefill_mod = @import("../prefill.zig");
 const pack_identity_mod = @import("pack_identity.zig");
 const env_vars = @import("../../../env.zig");
@@ -105,9 +106,14 @@ pub fn modelSettingsKey(lm: *const LoadedModel, cfg: *const ModelConfig, xfm: *c
         h.update("\x01");
         h.update(ns);
     }
+    var glp_buf: [64]u8 = undefined;
+    if (glp.launchNamespace(&glp_buf, lm.path)) |ns| {
+        h.update("\x02");
+        h.update(ns);
+    }
     var loop_buf: [64]u8 = undefined;
     if (loop_launch.launchNamespace(&loop_buf, lm.path)) |ns| {
-        h.update("\x02");
+        h.update("\x03");
         h.update(ns);
     }
     std.hash.autoHash(&h, .{ env_vars.int(.LAYER_CAP, usize, 0), env_vars.on(.DSV4_SKIP_MOE), forceGpuFamilyFallback() });

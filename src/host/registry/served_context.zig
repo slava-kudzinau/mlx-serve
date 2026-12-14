@@ -358,6 +358,7 @@ test "keyOf: every launch flag and every per-model setting field moves the key" 
         .loop = "auto",
         .loop_depth = 2,
         .loopcd = "{}",
+        .glp = "{\"path\":\"/v.gguf\"}",
         .config_overrides = "{}",
     };
     inline for (@typeInfo(Settings).@"struct".field_names) |name| {

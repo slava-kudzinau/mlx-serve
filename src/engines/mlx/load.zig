@@ -20,6 +20,8 @@ const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
 const loop_launch = @import("../../sdk/weights/loop_launch.zig");
+const glp = @import("../../sdk/weights/glp.zig");
+const glp_settings = @import("../../host/registry/glp_settings.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -225,6 +227,30 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                     return error.LoopUnsupported;
                 }
             }
+        }
+    }
+    // A GLP vector names one model the same way: the launch's, else the model's saved one.
+    const launch_armed = glp.armedOrigin(params.model_dir) == .launch;
+    if (!launch_armed) {
+        _ = glp.setSettings(params.model_dir, null);
+        if (try glp_settings.savedArm(params.model_dir, sch.io, sch.allocator)) |armed| {
+            if (!glp.setSettings(params.model_dir, armed)) {
+                log.err("[glp] {s}: too many models have GLP vectors armed\n", .{params.model_dir});
+                return error.GlpUnsupported;
+            }
+        }
+    }
+    // A load that fails past its arm leaves nothing armed for a model that is not served.
+    errdefer if (!launch_armed) {
+        _ = glp.setSettings(params.model_dir, null);
+    };
+    // A plugin that applies none is refused, never served bare.
+    if (glp.launchFor(params.model_dir)) |armed| {
+        defer glp.releaseVector(armed.vector);
+        const pb = params.config.plugin.?;
+        if (!pb.parsed.caps.glp) {
+            log.err("[glp] {s} ({s}): this pack takes no GLP vector\n", .{ params.model_dir, pb.table.name.slice() });
+            return error.GlpUnsupported;
         }
     }
     weights_ptr.* = if (served) Weights.init(sch.allocator) else try model_mod.loadModelWeights(sch.io, sch.allocator, params.model_dir, params.config, params.load_vision);
@@ -945,26 +971,29 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const disk_ok = module_binding != null or !has_ssm_layers or enable_ssm_cps;
         if (params.prefix_cache_disk_bytes > 0 and disk_ok) attach: {
             var ns_buf: [128]u8 = undefined;
-            var compose_buf: [256]u8 = undefined;
+            var compose_buf: [384]u8 = undefined;
             var lora_buf: [64]u8 = undefined;
             var loop_buf: [64]u8 = undefined;
             const int8: lane_qmm.PrefillMode = if (xfm_ptr.plugin) |b| lane_qmm.prefillMode(@intFromPtr(b.model)) else .off;
-            // Launch adapters (LoRA / loop) change what the stored K/V mean: their launch ids
-            // join the layout namespace, so each launch gets its own SSD root beside `base`.
+            // A launch's adapters, loop adapter or GLP vector change what the stored K/V mean: their
+            // ids join the layout namespace, so each launch gets its own SSD root beside `base`.
             const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8) catch break :attach;
             const lora_ns = lora_stack.launchNamespace(&lora_buf, entry.path);
             const loop_ns = loop_launch.launchNamespace(&loop_buf, entry.path);
+            var glp_buf: [64]u8 = undefined;
+            const glp_ns = glp.launchNamespace(&glp_buf, entry.path);
             const layout_ns: ?[]const u8 = blk: {
-                if (lora_ns) |a| {
-                    if (loop_ns) |b| {
-                        break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}|{s}", .{ base_ns orelse "", a, b }) catch break :blk base_ns;
-                    }
-                    break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", a }) catch break :blk base_ns;
-                }
-                if (loop_ns) |b| {
-                    break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", b }) catch break :blk base_ns;
-                }
-                break :blk base_ns;
+                const ids = [_]?[]const u8{ lora_ns, loop_ns, glp_ns };
+                var w: std.Io.Writer = .fixed(&compose_buf);
+                var any = false;
+                for (ids) |maybe| if (maybe) |id| {
+                    if (!any) w.writeAll(base_ns orelse "") catch break :blk base_ns;
+                    any = true;
+                    w.writeByte('|') catch break :blk base_ns;
+                    w.writeAll(id) catch break :blk base_ns;
+                };
+                if (!any) break :blk base_ns;
+                break :blk w.buffered();
             };
             const fp = kv_disk_cache.modelFingerprintWithLayout(
                 sch.allocator,

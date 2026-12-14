@@ -51,10 +51,12 @@ pub const Override = struct {
     loop_depth: ?u32 = null,
     /// A looped model's LoopCD decoding, as its plugin's parse reads it: the entry's JSON value. Owned.
     loopcd: ?[]const u8 = null,
+    /// A model's GLP vector as a JSON `{path, alpha?}` object, armed at load. Owned.
+    glp: ?[]const u8 = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
-            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loop == null and o.loop_depth == null and o.loopcd == null;
+            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loop == null and o.loop_depth == null and o.loopcd == null and o.glp == null;
     }
 
     /// Whether the model runs on the Neural Engine: the engine setting's choice, else the `ane` switch.
@@ -80,6 +82,8 @@ pub const Override = struct {
         if (o.drafter) |d| alloc.free(d);
         if (o.loop) |l| alloc.free(l);
         if (o.loopcd) |l| alloc.free(l);
+        if (o.glp) |g| alloc.free(g);
+        o.glp = null;
         o.chat_template_kwargs = null;
         o.config_overrides = null;
         o.drafter = null;
@@ -294,6 +298,9 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
     if (obj.get("loopcd")) |l| if (l != .null) {
         o.loopcd = std.json.Stringify.valueAlloc(alloc, l, .{}) catch null;
     };
+    if (obj.get("glp")) |value| {
+        if (value == .object) o.glp = std.json.Stringify.valueAlloc(alloc, value, .{}) catch null;
+    }
     return o;
 }
 
@@ -958,6 +965,19 @@ test "model_settings: the alias cache rereads the file only after it changes, at
     try std.testing.expectEqualStrings("/m/bb", c.pathForAlias(io, "q", &buf).?);
     try std.testing.expectEqualStrings("q", c.aliasForPath(io, .{ .path = "/m/bb/" }, &buf).?);
     try std.testing.expect(c.aliasForPath(io, .{ .path = "/m/a" }, &buf) == null);
+}
+
+test "model_settings: a GLP vector survives lookup and deinit" {
+    var s = try parse(std.testing.allocator,
+        \\{"/m/a": {"glp": {"path": "/tmp/v.gguf", "alpha": 1.5}}}
+    );
+    defer s.deinit();
+    var o = lookupPack(&s, std.testing.allocator, std.testing.io, "/m/a");
+    defer o.deinit(std.testing.allocator);
+    try std.testing.expect(o.glp != null);
+    try std.testing.expect(std.mem.indexOf(u8, o.glp.?, "/tmp/v.gguf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, o.glp.?, "1.5") != null);
+    try std.testing.expect(!o.isEmpty());
 }
 
 test "model_settings: an alias two models claim is named with both paths" {
