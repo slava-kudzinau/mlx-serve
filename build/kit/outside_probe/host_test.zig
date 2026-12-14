@@ -19,7 +19,7 @@ test "outside probe: a plugin's own test process makes an event, allocates and r
     var a = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(a);
     const shape = [_]i32{ 4, 256 };
-    try testing.expect(g.alloc_uninit(g.ctx, &shape, shape.len, @intFromEnum(mlx.mlx_dtype.uint8), @ptrCast(&a)).isOk());
+    try testing.expect(g.alloc_uninit(g.ctx, &shape, shape.len, @backingInt(mlx.mlx_dtype.uint8), @ptrCast(&a)).isOk());
     try testing.expectEqual(@as(usize, 1024), mlx.mlx_array_size(a));
 
     // The kernel takes bf16 rows only: the refusal comes back from the server's shim as a verdict.

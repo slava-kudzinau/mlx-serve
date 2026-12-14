@@ -44,6 +44,7 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
     ios_options.addOption([]const u8, "mlx_c_version", "unknown");
     ios_options.addOption([]const u8, "llama_tag", "unknown");
     ios_options.addOption([]const u8, "git_sha", "");
+    ios_options.addOption([]const u8, "build_id", "");
 
     const embedded: libs.Embedded = .init(b, ios_target, .ReleaseFast);
     const mod = b.createModule(.{

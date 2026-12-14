@@ -46,6 +46,9 @@ pub const Graph = struct {
         const llama_tag = b.option([]const u8, "llama-tag", "llama.cpp release tag (bNNNN)") orelse config.readLlamaTag(b) orelse "unknown";
 
         const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
+        // Distinct from git-sha above: this one is user-facing, stamped by app/build.sh
+        // (short sha + -dirty) and surfaced as the `commit` line of `--version`.
+        const build_id = b.option([]const u8, "build-id", "Build identifier (git sha) surfaced by `--version`; stamped by app/build.sh") orelse "";
         const slow_tests = b.option(bool, "slow-tests", "Also run the slow corpus-replay and benchmark tests") orelse false;
         const opt_inputs: BuildOptionInputs = .{
             .version = version,
@@ -53,6 +56,7 @@ pub const Graph = struct {
             .mlx_c_version = mlx_c_version,
             .llama_tag = llama_tag,
             .git_sha = git_sha,
+            .build_id = build_id,
             .units = units,
             .slow_tests = slow_tests,
         };
@@ -104,6 +108,7 @@ const BuildOptionInputs = struct {
     mlx_c_version: []const u8,
     llama_tag: []const u8,
     git_sha: []const u8,
+    build_id: []const u8,
     units: bool,
     slow_tests: bool,
 };
@@ -115,6 +120,7 @@ fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, llama_engine: bool) *st
     opts.addOption([]const u8, "mlx_c_version", in.mlx_c_version);
     opts.addOption([]const u8, "llama_tag", in.llama_tag);
     opts.addOption([]const u8, "git_sha", in.git_sha);
+    opts.addOption([]const u8, "build_id", in.build_id);
     opts.addOption(bool, "ios", false);
     opts.addOption(bool, "units", in.units);
     // True when libllama is actually linked; the host leaves its table out when false.

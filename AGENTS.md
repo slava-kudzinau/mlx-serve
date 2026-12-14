@@ -2,6 +2,8 @@
 
 Native Zig server running MLX-format LMs on Apple Silicon; OpenAI/Anthropic/Ollama-compatible HTTP APIs + native media generation. No Python. This file is the COMPRESSED layer; detail lives one hop away.
 
+**Fork purpose:** this fork exists mostly for the qwen4 loop-adapter work, developed on separate branches (`feat/qwen4-loop-*`, `pr/qwen4-loop-depth`) and their worktrees — not on `main`, which stays close to upstream.
+
 ## Detail map (read on demand)
 
 - `docs/reference.md` — pre-rewrite deep detail (a folder's `AGENTS.md` wins where they disagree): per-file contracts, media-gen schemas, API surfaces, LAN design, observability, embedded engines, arch numerics (dsv4/inkling/H3, Kokoro, runtime LoRA), website/tier list, licensing. Read its section BEFORE deep work on a subsystem.

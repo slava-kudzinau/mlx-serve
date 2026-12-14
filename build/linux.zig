@@ -34,6 +34,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     build_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
     build_options.addOption([]const u8, "llama_tag", config.readLlamaTag(b) orelse "unknown");
     build_options.addOption([]const u8, "git_sha", "");
+    build_options.addOption([]const u8, "build_id", "");
     build_options.addOption(bool, "ios", false);
     build_options.addOption(bool, "units", units);
     build_options.addOption(bool, "llama_engine", true);

@@ -898,6 +898,7 @@ pub fn main(init: std.process.Init) !void {
             const info = version_mod.Info{
                 // The build mode rides the app line: the bench scripts refuse a Debug binary by it.
                 .app = VERSION ++ " (" ++ @tagName(@import("builtin").mode) ++ ")",
+                .build_id = build_options.build_id,
                 .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
                 .mlx_c = build_options.mlx_c_version,
                 .nax = @import("mlx/device.zig").naxStatus(),

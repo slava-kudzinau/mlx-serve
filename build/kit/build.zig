@@ -119,13 +119,16 @@ pub const server_symbols = "^_(dsv41ev_|dsv41_alloc_|dsv41_row_qmv|dsv41_command
 
 /// Fails the build naming each server shim symbol `lib` defines or imports.
 fn serverSymbolGuard(b: *std.Build, lib: *std.Build.Step.Compile, name: []const u8) *std.Build.Step.Run {
-    const run = b.addSystemCommand(&.{ "/bin/sh", "-c",
+    const run = b.addSystemCommand(&.{
+        "/bin/sh",             "-c",
         \\out=$(nm -gj "$1") || exit 2
         \\bad=$(printf '%s\n' "$out" | grep -E "$2")
         \\[ -z "$bad" ] && exit 0
         \\echo "lib$3.dylib reaches the server's MLX shims by name, not through the Host table:" $bad >&2
         \\exit 1
-    , "server-symbol-guard" });
+        ,
+        "server-symbol-guard",
+    });
     run.addArtifactArg(lib);
     run.addArgs(&.{ server_symbols, name });
     run.expectExitCode(0);

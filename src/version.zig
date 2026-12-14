@@ -15,6 +15,11 @@ const std = @import("std");
 pub const Info = struct {
     /// mlx-serve app version (`build_options.version`).
     app: []const u8,
+    /// Build identifier (`build_options.build_id`): the short git sha, `-dirty`
+    /// suffixed when the tree had uncommitted changes. Empty (plain `zig build`,
+    /// no app/build.sh stamp) drops the `commit` line — the CalVer alone can't
+    /// tell two branch builds of the same release apart.
+    build_id: []const u8,
     /// MLX core, from `mlx_version()` at runtime.
     mlx: []const u8,
     /// mlx-c C bindings, the pinned submodule revision (no runtime API).
@@ -40,6 +45,9 @@ pub const Info = struct {
 /// every line always has a value token.
 pub fn writeReport(w: *std.Io.Writer, info: Info) !void {
     try w.print("mlx-serve {s}\n", .{val(info.app)});
+    if (info.build_id.len > 0) {
+        try w.print("commit {s}\n", .{info.build_id});
+    }
     try w.print("mlx {s}\n", .{val(info.mlx)});
     try w.print("mlx-c {s}\n", .{val(info.mlx_c)});
     try w.print("nax {s}\n", .{val(info.nax)});
@@ -69,6 +77,7 @@ fn val(s: []const u8) []const u8 {
 test "version: report renders one name-value line per component" {
     const s = try report(std.testing.allocator, .{
         .app = "26.7.9",
+        .build_id = "3b1a5fac",
         .mlx = "0.32.0",
         .mlx_c = "0.6.0",
         .nax = "on (M5 neural accelerators)",
@@ -80,6 +89,7 @@ test "version: report renders one name-value line per component" {
     defer std.testing.allocator.free(s);
     try std.testing.expectEqualStrings(
         \\mlx-serve 26.7.9
+        \\commit 3b1a5fac
         \\mlx 0.32.0
         \\mlx-c 0.6.0
         \\nax on (M5 neural accelerators)
@@ -93,6 +103,7 @@ test "version: report renders one name-value line per component" {
 test "version: empty ggml commit drops the parenthetical; blank pins read as unknown" {
     const s = try report(std.testing.allocator, .{
         .app = "26.7.9",
+        .build_id = "", // plain zig build: no stamp, no commit line
         .mlx = "0.32.0",
         .mlx_c = "", // build.sh couldn't resolve it (dev build)
         .nax = "",

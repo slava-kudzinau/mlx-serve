@@ -121,7 +121,7 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
     // `kit.streamed`'s read pool, which a streaming plugin compiles in (`build.zig` `streamSources`), and the server's
     // MLX shims, which a plugin's own test executable compiles in (`testHost`).
     for ([_][]const u8{
-        "q3_lookahead4_exl3.c", "q3_lookahead4.h",     "mlx_alloc_shim.cpp",  "mlx_alloc_shim.h",     "mlx_event_shim.cpp",
+        "q3_lookahead4_exl3.c", "q3_lookahead4.h",      "mlx_alloc_shim.cpp",   "mlx_alloc_shim.h",  "mlx_event_shim.cpp",
         "mlx_event_shim.h",     "mlx_launch_cache.inc", "mimo_gpu_address.inc", "dsv41_row_qmv.inc", "q3_event_shim.mm",
     }) |f|
         _ = wf.addCopyFile(b.path(b.fmt("src/sdk/weights/streamed/csrc/{s}", .{f})), b.fmt("{s}/src/sdk/weights/streamed/csrc/{s}", .{ name, f }));

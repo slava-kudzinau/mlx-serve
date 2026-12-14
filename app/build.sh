@@ -175,6 +175,16 @@ fi
 # tests/test_release_workflow_gates.sh.
 export MLX_SERVE_VERSION="$CALVER"
 
+# Build identifier for the `commit` line of `mlx-serve --version` (src/version.zig):
+# short sha + a -dirty marker, so a running binary can be told apart from every
+# other build of the same CalVer. Distinct from -Dgit-sha, which keys the
+# round-cost cache and is deliberately NOT set here (a dirty-tree sha must not
+# stand for the executable bytes).
+BUILD_ID="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if ! git -C "$PROJECT_ROOT" diff --quiet HEAD 2>/dev/null; then
+    BUILD_ID="$BUILD_ID-dirty"
+fi
+
 if [ "$FAST_DEV" = "1" ]; then
     echo "=== Building MLX Core v$CALVER (FAST_DEV — not shippable) ==="
 else
@@ -225,6 +235,7 @@ build_engine() {
     echo "→ zig build ${ZIG_OPT[*]}..."
     local start=$SECONDS
     DEVELOPER_DIR="$ZIG_DEVELOPER_DIR" "$ZIG" build "${ZIG_OPT[@]}" -Dversion="$MLX_SERVE_VERSION" \
+      -Dbuild-id="$BUILD_ID" \
       -Dmlx-c-version="${mlxc_version:-unknown}" -Dllama-tag="${llama_tag:-unknown}" \
       ${ZIG_MODE_FLAGS[@]+"${ZIG_MODE_FLAGS[@]}"} 2>&1 | tail -3
     # The bundled guest agent (static aarch64-linux ELF) rides inside the app.
